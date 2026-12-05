@@ -301,11 +301,12 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
+def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None, timer=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency), sample_csv=sample_csv)
-    on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
+    run_fused = partial(case.run_fused, low_latency=low_latency, timer=timer)
+    prof = profile(partial(run_fused, use_rms_norm=False), sample_csv=sample_csv)
+    on_us = profile(run_fused).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
@@ -346,7 +347,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
     on_us = rank_stats[:, 5].amax().item()
     rms_prefix = 'OFF ' if case.rms_weight is not None else ''
     rms_perf = f' | ON {on_us:.2f} us | ON/OFF {100 * (on_us / fused_us - 1):+.2f}%' if case.rms_weight is not None else ''
-    return (f'{rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
+    return (f'timer={"on" if timer is not None else "off"} | {rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
             f'HBM {averages[3] / fused_us / 1e3:6.1f} GB/s/rank | '
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
@@ -365,7 +366,7 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
-    timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
+    timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -396,6 +397,8 @@ def test(local_rank, args):
                         case.run_fused(low_latency=args.low_latency, timer=timer)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
+                        if args.profile_timer:
+                            case.run_fused(use_rms_norm=False, low_latency=args.low_latency, timer=timer)
                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
@@ -419,10 +422,11 @@ def test(local_rank, args):
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
-                                         sample_csv=sample_csv), once_in_node=True)
+                                         sample_csv=sample_csv, timer=timer if args.profile_timer else None),
+                               once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
-                if timer is not None:
+                if args.timer_dir is not None:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
                     for _ in range(10):
@@ -473,11 +477,15 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--profile-timer', action='store_true',
+                        help='enable the timer on every profiled fused launch')
     parser.add_argument('--timer-dir', type=Path,
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.profile_timer and args.skip_prof:
+        parser.error('--profile-timer requires profiling (omit --skip-prof)')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
