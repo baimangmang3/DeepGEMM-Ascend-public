@@ -77,6 +77,10 @@ class SymmBuffer:
             _validate_union_mapping(port_ids, group.size())
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
+        self._default_combine_urma = False
+        self._policy_num_tokens = None
+        self._urma_hosts = None if base is None else base._urma_hosts
+        self._urma_rows = None if base is None else base._urma_rows
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -105,6 +109,7 @@ class SymmBuffer:
         self.handle = None
         self.buffer = None
         self.group = None
+        self._urma_rows = self._urma_hosts = None
         self.x = self.x_sf = None
         self.topk_idx = self.topk_weights = None
         self.shared_l1_acts = self.shared_l1_acts_sf = None
@@ -123,8 +128,10 @@ class SymmBuffer:
         Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
         """
         assert self.handle is not None
-        rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
+        hosts = () if rank_hosts is None else tuple(rank_hosts)
+        rows = self.handle.prepare_combine_urma(list(hosts))
         dist.barrier(self.group)
+        self._urma_hosts, self._urma_rows = hosts, rows
         return rows
 
     @property
@@ -136,28 +143,42 @@ def create_pod_union_flash_buffer(
     group: dist.ProcessGroup,
     num_tokens: int,
     *,
-    union_port_ids: Sequence[int],
+    union_port_ids: Sequence[int] | None = None,
     rank_hosts: Sequence[int],
+    base: SymmBuffer | None = None,
 ) -> tuple[SymmBuffer, bool]:
-    """Allocate the EP64 Flash workspace and return it with the Combine URMA flag.
+    """Allocate an EP64 Flash workspace with the default Combine strategy.
 
     All ranks must call this collectively with the same token count and mappings.
-    Reuse a buffer for the same active per-rank token count, with invocations
-    ordered on the caller's stream.
+    Pass the physical port mapping when the selected strategy uses V5.
+    Reuse a buffer for the same active per-rank token count. Views may borrow
+    a base with the same layout and sufficient capacity when ordered on one stream.
+    Prepare the base channels collectively before deriving views in different orders.
     """
     if group.size() != 64:
         raise ValueError('The POD Union Flash policy requires EP64')
     policy = select_pod_union_flash_policy(num_tokens)
-    ports, hosts = tuple(union_port_ids), tuple(rank_hosts)
-    _validate_union_mapping(ports, group.size())
+    ports, hosts = None if union_port_ids is None else tuple(union_port_ids), tuple(rank_hosts)
+    if ports is not None:
+        _validate_union_mapping(ports, group.size())
+    if policy.union_sync and ports is None:
+        raise ValueError(f'EP64 Flash BS{num_tokens} requires the physical Union port mapping')
     _validate_union_mapping(hosts, group.size())
+    if base is not None and base._union_sync_mode != (5 if policy.union_sync else 0):
+        raise ValueError('The EP64 Flash workspace layout must match its base')
     buffer = SymmBuffer(
         group, num_experts=384, num_max_tokens_per_rank=num_tokens, num_topk=6,
         hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
-        union_port_ids=ports if policy.union_sync else None, union_sync=policy.union_sync,
+        union_port_ids=ports if policy.union_sync else None, union_sync=policy.union_sync, base=base,
     )
     if policy.combine_urma:
-        buffer.prepare_combine_urma(list(hosts))
+        if buffer._urma_hosts is None:
+            buffer.prepare_combine_urma(list(hosts))
+        elif buffer._urma_hosts != hosts:
+            buffer.destroy()
+            raise ValueError('The EP64 Flash host mapping must match the prepared base')
+    buffer._default_combine_urma = policy.combine_urma
+    buffer._policy_num_tokens = num_tokens
     return buffer, policy.combine_urma
 
 
@@ -250,7 +271,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
-                     combine_urma: bool = False) -> None:
+                     combine_urma: bool | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -259,9 +280,18 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     to record a pipeline trace. Keep it alive until stream completion.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
-    Buffers configured with union_port_ids require explicit low_latency=True.
+    With combine_urma omitted, use the EP64 Flash workspace strategy when configured.
+    It fixes the active token count at creation and selects low latency by default.
+    Buffers configured with union_port_ids through SymmBuffer require low_latency=True.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if sym_buffer._policy_num_tokens is not None:
+        if y.size(0) != sym_buffer._policy_num_tokens:
+            raise ValueError(f'EP64 Flash workspace expects {sym_buffer._policy_num_tokens} tokens per rank, got {y.size(0)}')
+        if low_latency is None and (sym_buffer._default_combine_urma or sym_buffer._union_sync_mode):
+            low_latency = True
+    if combine_urma is None:
+        combine_urma = sym_buffer._default_combine_urma
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,

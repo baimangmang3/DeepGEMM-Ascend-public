@@ -183,14 +183,17 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
+默认启用 EP64 Flash 选型。运行含 V5 的档位时，用 `--union-port-order` 提供按 `--hosts` 顺序排列的 8 个实际物理端口 ID。`--combine-policy mte` 运行全互拉 MTE 基线。启动器逐 rank 校验每档的路径和跨机写回行数，回执保存为 `rankNNNN_combine.json`。
+
+在希望归档结果的目录运行。`${PORT_ORDER[@]}` 来自本次部署拓扑。
 
 ```bash
-python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
-python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0 --union-port-order "${PORT_ORDER[@]}"
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1 --union-port-order "${PORT_ORDER[@]}"
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0 --combine-policy mte
 ```
 
-在 `.180` 上用 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 1` 可以先快进更新脚本所在仓库的当前分支，再用新版启动器运行；`--timer 0` 同样适用。主仓 HTTPS 拉取、子模块初始化和补取提交默认使用 HTTP 代理 `http://141.1.171.5:55667`。可用 `MEGAMOE_GIT_PROXY` 指定其他代理，设为空字符串可直连。代理仅在执行 Git 的子进程中生效。
+在 `.180` 上可用 `bash scripts/pull_and_run_megamoe_ep64.sh` 传入同样的参数，先快进更新当前分支再运行。主仓 HTTPS 拉取、子模块初始化和补取提交默认使用 HTTP 代理 `http://141.1.171.5:55667`。可用 `MEGAMOE_GIT_PROXY` 指定其他代理，设为空字符串可直连。代理仅在执行 Git 的子进程中生效。
 
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
@@ -248,7 +251,7 @@ v4 记录 AIV1 调度轮询和组切换排空，并记录最终归约的轮询�
 
 ### EP64 Flash policy for POD Union
 
-For the Flash shape (H5120, I2304, 384 routed experts, top-k 6 and one shared expert), opt in with the physical port and host IDs in process-group rank order. Each mapping assigns a distinct ID to each consecutive block of eight ranks. Pass the active per-rank batch size and use the returned Combine flag for the fused launch.
+For the Flash shape (H5120, I2304, 384 routed experts, top-k 6 and one shared expert), create the workspace using the same active per-rank batch size on every rank. Supply host IDs in process-group rank order and physical port IDs for V5. Each mapping assigns a distinct ID to each consecutive block of eight ranks. Fused launches use the workspace strategy by default.
 
 | Tokens per rank | Dispatch | Combine |
 | --- | --- | --- |
@@ -260,7 +263,7 @@ For the Flash shape (H5120, I2304, 384 routed experts, top-k 6 and one shared ex
 V5 enables delayed Combine when both source groups fill whole M-blocks and the results fit in the existing GMM2 ring. Otherwise it uses its fixed M-block schedule.
 
 ```python
-sym_buffer, combine_urma = deep_gemm.create_pod_union_flash_buffer(
+sym_buffer, _ = deep_gemm.create_pod_union_flash_buffer(
     group, num_tokens, union_port_ids=rank_union_ports, rank_hosts=rank_hosts,
 )
 # Fill sym_buffer.x, sym_buffer.x_sf, sym_buffer.topk_idx and sym_buffer.topk_weights.
@@ -268,8 +271,6 @@ deep_gemm.fp8_fp4_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     shared_l1_weights=shared_l1_weights,
     shared_l2_weights=shared_l2_weights,
-    low_latency=True if combine_urma else None,
-    combine_urma=combine_urma,
 )
 ```
 

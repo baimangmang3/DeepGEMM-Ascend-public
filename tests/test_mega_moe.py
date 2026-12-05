@@ -1,6 +1,7 @@
 import argparse
 from functools import partial
 import importlib.util
+import json
 import os
 from itertools import groupby, product
 from pathlib import Path
@@ -11,6 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
+from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
@@ -352,6 +354,32 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
 
+def check_combine_backend(case, rank_hosts, rank, route):
+    buffer = case.buffer
+    if buffer._default_combine_urma != route.combine_urma or buffer._union_sync_mode != (5 if route.union_sync else 0):
+        raise RuntimeError(f'Rank {rank} selected the wrong BS{case.y.size(0)} workspace for {route.backend}')
+    receipt = dict(backend=route.backend, remote_rows=0, expected_remote_rows=0)
+    if route.combine_urma:
+        rows = buffer._urma_rows
+        if rows is None:
+            raise RuntimeError(f'Rank {rank} has no prepared URMA channels for {route.backend}')
+        # Count the transfers to this rank from the actual routes, including uniform/skew.
+        local_experts = buffer.num_experts // buffer.group.size()
+        peers = case.topk_idx.cpu().reshape(-1)
+        expected = torch.bincount(peers[peers >= 0] // local_experts, minlength=buffer.group.size())
+        expected[[r for r, host in enumerate(rank_hosts) if host == rank_hosts[rank]]] = 0
+        expected = expected.to(device=case.y.device, dtype=torch.int32)
+        dist.all_reduce(expected, group=buffer.group)
+        rows.fill_(-1)
+        case.run_fused(low_latency=True)
+        counts = rows.cpu()
+        sent, needed = int(counts.sum()), int(expected[rank])
+        if int(counts.min()) < 0 or sent != needed:
+            raise RuntimeError(f'Rank {rank} BS{case.y.size(0)} {route.backend} wrote {sent} URMA rows, expected {needed}')
+        receipt.update(remote_rows=sent, expected_remote_rows=needed)
+    return receipt
+
+
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
@@ -362,10 +390,34 @@ def test(local_rank, args):
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared)[0]
         return num_bytes, capacity, experts, topk, shared
 
-    # In the Cartesian test matrix, break aligned-size ties by every progress-capacity dimension
-    (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
-    base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
-                                topk, hidden, intermediate, num_shared_experts=shared)
+    policy_bases = {}
+    if args.ep64_flash_policy:
+        if (num_ranks != 64 or args.num_processes != 8 or args.low_latency is not True
+                or any((shape, experts, topk, shared, capacity) != ((5120, 2304), 384, 6, 1, None)
+                       or tokens < 1 for shape, experts, topk, tokens, shared, capacity, _ in args.configs)):
+            raise ValueError('EP64 Flash strategy requires 8x8 ranks, Flash shape, low latency and capacity equal to the active BS')
+        rank_hosts = [r // args.num_processes for r in range(num_ranks)]
+        rank_ports = ([port for port in args.union_port_order for _ in range(args.num_processes)]
+                      if args.union_port_order is not None else None)
+        policy_cases = {}
+        for config in args.configs:
+            tokens = config[3]
+            route = select_pod_union_flash_policy(tokens)
+            policy_cases.setdefault(route.union_sync, []).append(tokens)
+
+        # All ranks allocate and prepare identical layouts before rank-sharded JIT compilation.
+        for sync, sizes in policy_cases.items():
+            root, _ = deep_gemm.create_pod_union_flash_buffer(group, max(sizes), union_port_ids=rank_ports,
+                                                             rank_hosts=rank_hosts)
+            if root._urma_rows is None and any(select_pod_union_flash_policy(bs).combine_urma for bs in sizes):
+                root.prepare_combine_urma(rank_hosts)
+            policy_bases[sync] = root
+        base = max(policy_bases.values(), key=lambda root: root.num_max_tokens_per_rank)
+    else:
+        # Break aligned-size ties by every progress-capacity dimension.
+        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
+        base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
+                                    topk, hidden, intermediate, num_shared_experts=shared)
     timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -380,9 +432,14 @@ def test(local_rank, args):
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(num_tokens):
             case.buffer.destroy()
-            case.buffer = deep_gemm.SymmBuffer(
-                group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=base)
+            if args.ep64_flash_policy:
+                route = select_pod_union_flash_policy(num_tokens)
+                case.buffer, _ = deep_gemm.create_pod_union_flash_buffer(
+                    group, num_tokens, union_port_ids=rank_ports, rank_hosts=rank_hosts, base=policy_bases[route.union_sync])
+            else:
+                case.buffer = deep_gemm.SymmBuffer(
+                    group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
+                    hidden, intermediate_hidden, num_shared_experts=shared, base=base)
             case.create_inputs(num_tokens)
 
         try:
@@ -413,13 +470,25 @@ def test(local_rank, args):
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                case_name = f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                receipts_dir = args.samples_dir or args.timer_dir
+                if args.ep64_flash_policy:
+                    route = select_pod_union_flash_policy(num_tokens)
+                    receipt = check_combine_backend(case, rank_hosts, rank, route)
+                    dist_print(f'Combine={route.backend} | ', once_in_node=True)
+                else:
+                    receipt = dict(backend='mte', remote_rows=0, expected_remote_rows=0)
+                if receipts_dir is not None:
+                    path = receipts_dir / case_name / f'rank{rank:04d}_combine.json'
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(dict(rank=rank, bs=num_tokens, **receipt)) + '\n')
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
-                    sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
+                    sample_csv = (args.samples_dir / case_name /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
                                          sample_csv=sample_csv, timer=timer if args.profile_timer else None),
@@ -435,7 +504,7 @@ def test(local_rank, args):
                     sync_before_forward(group)
                     run_timed()
                     # The copy waits for the kernel on this worker's current stream.
-                    trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                    trace_dir = args.timer_dir / case_name
                     count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     dist.barrier(group)
@@ -444,7 +513,8 @@ def test(local_rank, args):
             del case
             # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
             torch.npu.empty_cache()
-    base.destroy()
+    for root in policy_bases.values() if policy_bases else (base,):
+        root.destroy()
     dist.destroy_process_group()
 
 
@@ -476,6 +546,10 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
+    parser.add_argument('--ep64-flash-policy', action='store_true',
+                        help='use the EP64 Flash per-BS Combine strategy')
+    parser.add_argument('--union-port-order', type=int, nargs=8,
+                        help='physical Union ports in node rank order, required for V5')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--profile-timer', action='store_true',
                         help='enable the timer on every profiled fused launch')
@@ -484,6 +558,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.union_port_order is not None and (not args.ep64_flash_policy or len(set(args.union_port_order)) != 8):
+        parser.error('--union-port-order needs --ep64-flash-policy and eight distinct physical ports')
     if args.profile_timer and args.skip_prof:
         parser.error('--profile-timer requires profiling (omit --skip-prof)')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'

@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import shlex
 import signal
 import subprocess
@@ -92,6 +93,24 @@ def prepare_code(args, output):
     return snapshot
 
 
+def flash_policy():
+    source = Path(__file__).resolve().parents[1] / 'deep_gemm' / 'mega' / 'pod_union_policy.py'
+    return runpy.run_path(str(source))['select_pod_union_flash_policy']
+
+
+def configure_combine(args, parser):
+    world = len(args.hosts) * args.num_processes
+    args.ep64_flash_policy = args.combine_policy == 'auto' and world == 64
+    if args.ep64_flash_policy and (len(args.hosts) != 8 or args.num_processes != 8):
+        parser.error('EP64 Flash auto strategy requires eight hosts with eight devices each')
+    if args.union_port_order is not None and (not args.ep64_flash_policy or len(set(args.union_port_order)) != 8):
+        parser.error('--union-port-order needs EP64 Flash auto strategy and eight distinct physical ports')
+    if args.ep64_flash_policy and args.union_port_order is None:
+        select = flash_policy()
+        if any(select(bs).union_sync for bs in args.num_tokens):
+            parser.error('V5 needs --union-port-order in --hosts order; use --combine-policy mte for the full-exchange baseline')
+
+
 def launch(args, output, code):
     # Stage by node even on shared filesystems. Pull from successful workers over SSH.
     jobs = {}
@@ -107,6 +126,10 @@ def launch(args, output, code):
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
+            if args.ep64_flash_policy:
+                test += ['--ep64-flash-policy']
+                if args.union_port_order is not None:
+                    test += ['--union-port-order', *map(str, args.union_port_order)]
             if args.timer:
                 test += ['--skip-prof', '--timer-dir', str(stage)]
             else:
@@ -161,10 +184,19 @@ def launch(args, output, code):
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary = []
+    select = flash_policy()
     for case, bs in enumerate(args.num_tokens, 1):
+        backend = select(bs).backend if args.ep64_flash_policy else 'mte'
         maxima = [0.] * 30
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
+            receipt_path = directory / f'rank{rank:04d}_combine.json'
+            receipt = json.loads(receipt_path.read_text())
+            if (receipt['rank'], receipt['bs'], receipt['backend']) != (rank, bs, backend):
+                raise RuntimeError(f'Incorrect Combine path in {receipt_path}, expected {backend}')
+            if (receipt['remote_rows'] != receipt['expected_remote_rows']
+                    or receipt['remote_rows'] < 0 or (backend == 'mte' and receipt['remote_rows'] != 0)):
+                raise RuntimeError(f'Incorrect Combine row count in {receipt_path}')
             if args.timer:
                 for ext in ('csv', 'json'):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
@@ -203,6 +235,10 @@ def main():
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+                        help='auto selects the EP64 Flash strategy; mte runs the full-exchange baseline')
+    parser.add_argument('--union-port-order', type=int, nargs=8,
+                        help='physical Union ports in --hosts order, required for V5')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -213,6 +249,7 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
+    configure_combine(args, parser)
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
