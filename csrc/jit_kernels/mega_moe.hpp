@@ -39,11 +39,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -51,7 +52,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr);
+        args.rms_weight != nullptr, interleave_nz);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
