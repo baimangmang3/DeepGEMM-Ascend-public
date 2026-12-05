@@ -42,3 +42,9 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 \
 每组额外进行 10 次预热、30 次正式采样；两种模式均保留相同 all-reduce barrier、L2 flush 和 msprof 设置。每次 clock-on 的校准/sleep 都通过 native 回调排在融合 task 之前，PMU 只选择 `mega_moe_impl`，不把校准、sleep 或 host 等待计入融合 task 耗时。该 PMU task duration 包括 kernel 尾部 flush/Publish，与 trace envelope 不同。
 
 保存每 rank 的 `rankXXXX_msprof.csv` 和 `rankXXXX_clock_samples.json`。`kernel_distributions.json` 按同一 iteration 的全部 rank 计算 `max(duration)-min(duration)`，输出每轮值及极差分布 min/p50/p95/max，同时输出最慢 rank 耗时分布。clock-on 验证每个正式 iteration 的所有 rank 使用同一个 reference；耗时比较不相减不同设备的绝对时间戳。
+
+## Recorder 打点开销
+
+固定 `--clock-align 1 --measure-timer`，分别运行 `--timer 0` 和 `--timer 1`。timer=0 传入空 timer、使用 `PipelineTimer<false>` 编译特化；timer=1 使用 Recorder。两组采用相同的算子前对齐、11轮准备运行、10轮采样预热和30轮正式采样，以及相同的PMU采集、barrier和L2设置。
+
+以 off/on/on/off 交叉运行，按每种模式完整60轮统计 min/max/P50/P95。开启后的绝对增量为 `on-off`（μs），百分比为 `(on-off)/off*100%`，正值表示增加，负值表示减少。主表使用每轮最慢rank耗时，另保留全部rank样本分布及同轮rank极差。PMU涵盖融合kernel尾部Recorder flush/Publish，不含校准、sleep和host等待。两组的外部PMU测量均开启，切换的是算子内部Recorder。

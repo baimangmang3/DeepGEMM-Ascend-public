@@ -109,8 +109,9 @@ def launch(args, output, code):
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
-            if args.timer:
-                test += ['--skip-prof', '--timer-dir', str(stage), '--clock-align', str(args.clock_align),
+            if args.timer or args.measure_timer:
+                test += ['--skip-prof', '--timer-dir' if args.timer else '--samples-dir', str(stage),
+                         '--clock-align', str(args.clock_align),
                          '--clock-align-lead-us', str(args.clock_align_lead_us)]
                 if args.measure_timer:
                     test += ['--measure-timer']
@@ -186,8 +187,7 @@ def summarize_rank_samples(samples):
 
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
-    summary = []
-    timings = []
+    summary, timings, percentiles = [], [], []
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
         measured_ranks = []
@@ -211,54 +211,47 @@ def verify(args, output):
                                     kernel_us=max(e['dur'] for e in trace['traceEvents']
                                                   if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
                                     clock_alignment=alignment))
+            if args.measure_timer or not args.timer:
+                path = directory / f'rank{rank:04d}_msprof.csv'
+                with path.open(newline='') as f:
+                    rows = list(csv.DictReader(f))
+                if [int(r['iteration']) for r in rows] != list(range(1, 31)):
+                    raise RuntimeError(f'Expected 30 ordered PMU samples: {path}')
+                durations = [float(r['duration_us']) for r in rows]
+                if any(not math.isfinite(x) or x <= 0 for x in durations):
+                    raise RuntimeError(f'Invalid PMU duration: {path}')
                 if args.measure_timer:
-                    with (directory / f'rank{rank:04d}_msprof.csv').open(newline='') as f:
-                        rows = list(csv.DictReader(f))
-                    if [int(r['iteration']) for r in rows] != list(range(1, 31)):
-                        raise RuntimeError(f'Expected 30 timer-on PMU samples: {directory}, rank {rank}')
-                    durations = [float(r['duration_us']) for r in rows]
-                    if any(not math.isfinite(x) or x <= 0 for x in durations):
-                        raise RuntimeError(f'Invalid PMU duration: {directory}, rank {rank}')
                     measured_ranks.append(durations)
                     clocks = json.loads((directory / f'rank{rank:04d}_clock_samples.json').read_text())
-                    if clocks['timer'] != 1 or clocks['clock_align'] != bool(args.clock_align) or len(clocks['samples']) != 30:
+                    if clocks['timer'] != args.timer or clocks['clock_align'] != bool(args.clock_align) or len(clocks['samples']) != 30:
                         raise RuntimeError(f'Measurement configuration mismatch: {directory}, rank {rank}')
                     if args.clock_align:
                         local = [r['reference_cycle'] for r in clocks['samples']]
                         if references is not None and references != local:
                             raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
                         references = local
-                continue
-            path = directory / f'rank{rank:04d}_msprof.csv'
-            with path.open(newline='') as f:
-                rows = list(csv.DictReader(f))
-            if [int(row['iteration']) for row in rows] != list(range(1, 31)):
-                raise RuntimeError(f'Expected 30 ordered launches in {path}')
-            for i, row in enumerate(rows):
-                us = float(row['duration_us'])
-                if not math.isfinite(us) or us <= 0:
-                    raise RuntimeError(f'Invalid duration in {path}, iteration {i+1}')
-                maxima[i] = max(maxima[i], us)
-        if args.timer and args.measure_timer:
+                else:
+                    maxima = [max(a, b) for a, b in zip(maxima, durations)]
+        if args.measure_timer:
             timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
-                                clock_align=bool(args.clock_align), timer=1,
+                                clock_align=bool(args.clock_align), timer=args.timer,
                                 **summarize_rank_samples(measured_ranks)))
-        if not args.timer:
+        elif not args.timer:
+            values = distribution(maxima)
+            # 保留原 timer=0 输出的 P99 列。
             ordered = sorted(maxima)
-            # Linear interpolation over the 30 per-iteration slowest ranks.
-            def percentile(q):
-                x = q * (len(ordered) - 1)
-                return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
-            summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
+            x = .99 * (len(ordered) - 1)
+            p99 = ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
+            percentiles.append([bs, world, len(maxima), values['p50'], values['p95'], p99])
     if timings:
         (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
     if args.timer:
         (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    elif summary:
+    elif percentiles:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['tokens_per_rank', 'ranks', 'iterations', 'p50_us', 'p95_us', 'p99_us'])
-            writer.writerows(summary)
+            writer.writerows(percentiles)
 
 
 def main():
@@ -266,7 +259,7 @@ def main():
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='timer=1 时额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，默认关闭')
+                        help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
@@ -279,7 +272,7 @@ def main():
     parser.add_argument('--ssh-key', type=Path, help='宿主机已有 SSH 私钥路径，不读取或复制密钥内容')
     parser.add_argument('--git-proxy', default='', help='可选代码/子模块下载代理，默认沿用原 Git 配置')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=1,
-                        help='timer=1 时算子前 sleep-until-tick，默认开启；timer=0 不生效')
+                        help='timer=1 或 --measure-timer 时算子前 sleep-until-tick，默认开启')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
@@ -288,8 +281,6 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
-    if args.measure_timer and not args.timer:
-        parser.error('--measure-timer requires --timer 1')
     if args.ssh_key:
         SSH_OPTIONS.extend(['-i', str(args.ssh_key.resolve())])
     if args.output_dir and not args.output_dir.is_absolute():

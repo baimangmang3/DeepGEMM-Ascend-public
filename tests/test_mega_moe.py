@@ -425,7 +425,7 @@ def test(local_rank, args):
                                          sample_csv=sample_csv), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
-                if timer is not None:
+                if timer is not None or args.measure_timer:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
                     alignment = None
@@ -435,10 +435,12 @@ def test(local_rank, args):
                                 run_timed(before_launch=before_launch)
                         else:
                             run_timed()
-                    # The copy waits for the kernel on this worker's current stream.
-                    trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
-                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
-                    print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
+                    result_root = args.timer_dir if timer is not None else args.samples_dir
+                    trace_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                    if timer is not None:
+                        # copy 等待当前 stream 完成，timer-off 不分配或读取 Recorder。
+                        count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
+                        print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []
 
@@ -458,7 +460,7 @@ def test(local_rank, args):
                                      num_warmups=10, num_tests=30, backend='fast',
                                      barrier_comm_profiling=True, sample_csv=sample)
                         (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
-                            dict(clock_align=bool(clock_align), timer=1, warmups=10,
+                            dict(clock_align=bool(clock_align), timer=int(timer is not None), warmups=10,
                                  measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')
                     dist.barrier(group)
         finally:
@@ -500,7 +502,7 @@ if __name__ == '__main__':
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='额外采集 10 轮预热、30 轮 timer-on 融合 task PMU 耗时，默认关闭')
+                        help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='算子前在当前 stream 调用 sleep-until-tick，默认关闭')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
@@ -510,8 +512,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
-    if args.measure_timer and args.timer_dir is None:
-        parser.error('--measure-timer requires --timer-dir')
+    if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
+        parser.error('--measure-timer requires --timer-dir or --samples-dir')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

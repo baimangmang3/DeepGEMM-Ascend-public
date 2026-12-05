@@ -71,6 +71,41 @@ class RecorderRaw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
+        from types import SimpleNamespace
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_timer_off', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
+                               timer=0, measure_timer=True, clock_align=1)
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            case = output / 'node00/case001_bs32_shared1'
+            case.mkdir(parents=True)
+            for rank in range(2):
+                with (case / f'rank{rank:04d}_msprof.csv').open('w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['iteration', 'duration_us'])
+                    writer.writerows((i, 10. + i + rank) for i in range(1, 31))
+                clocks = dict(timer=0, clock_align=True,
+                              samples=[dict(reference_cycle=1000+i) for i in range(30)])
+                (case / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(clocks))
+            runner.verify(args, output)
+            measured = json.loads((output / 'kernel_distributions.json').read_text())[0]
+            self.assertEqual(measured['timer'], 0)
+            self.assertEqual(measured['rank_range_us']['p50'], 1.)
+            path = case / 'rank0001_clock_samples.json'
+            clocks['timer'] = 1
+            path.write_text(json.dumps(clocks))
+            with self.assertRaisesRegex(RuntimeError, 'configuration mismatch'):
+                runner.verify(args, output)
+            clocks['timer'] = 0
+            clocks['samples'][0]['reference_cycle'] += 1
+            path.write_text(json.dumps(clocks))
+            with self.assertRaisesRegex(RuntimeError, 'clock reference mismatch'):
+                runner.verify(args, output)
+
     def test_rank_range_uses_matching_iterations(self):
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         runner_spec = importlib.util.spec_from_file_location('ep64_runner', runner_path)
