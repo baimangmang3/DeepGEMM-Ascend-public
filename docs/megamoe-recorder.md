@@ -14,7 +14,7 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
 
 每 lane 用 `Recorder<256>` 缓存，分批追加到 DirectWriter，尾部 Publish 一次。96 lanes（32 AIC + 64 AIV），每 lane GM 容量 65536 条。Host 等待 stream 完成，严格要求 COMMITTED、零 dropped、事件完整配对。Recorder 不保证比 DirectWriter 更快。kernel envelope 的结束点仍位于最终 drain/Publish 之前，不能代替完整 launch 的 ACL Event 耗时。
 
-`allocate_timer(device)` 返回含 descriptor 的 int64 Tensor，native 每次 launch 仅清状态区。禁止整个 Tensor `zero_()` 或 clone/move 改变地址。新协议为 4 / TileXR DeviceView ABI 2，离线解码保留协议 3 支持。CSV 保留本地 cycle；JSON 使用 rank0 tick 参考系。SDK 版权、来源和文件哈希见 [来源](../deep_gemm/include/tilexr/来源.md)。
+`allocate_timer(device)` 返回含 descriptor 的 int64 Tensor，native 每次 launch 仅清状态区。禁止整个 Tensor `zero_()` 或 clone/move 改变地址。新协议为 4 / TileXR DeviceView ABI 2，离线解码保留协议 3 支持。CSV 保留本地 cycle；JSON 使用 rank0 tick 参考系。
 
 ## 八机容器运行
 
