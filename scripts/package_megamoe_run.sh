@@ -4,6 +4,7 @@ set -euo pipefail
 repo=$1
 revision=$2
 python=$3
+proxy=${4:-}
 cd "$repo"
 cache="$repo/.megamoe-runs/code"
 mkdir -p "$cache"
@@ -41,10 +42,10 @@ if [[ ! -f "$lib" ]]; then
     for dep in third-party/deep-jit third-party/magic_enum; do
         pin=$(git rev-parse "$revision:$dep")
         if [[ ! -e "$dep/.git" ]]; then
-            GIT_TERMINAL_PROMPT=0 bash "$repo/scripts/megamoe_git.sh" submodule update --init -- "$dep"
+            GIT_TERMINAL_PROMPT=0 bash "$repo/scripts/megamoe_git.sh" --proxy "$proxy" submodule update --init -- "$dep"
         fi
         if ! git -C "$dep" cat-file -e "$pin^{commit}" 2>/dev/null; then
-            GIT_TERMINAL_PROMPT=0 bash "$repo/scripts/megamoe_git.sh" -C "$dep" fetch origin "$pin"
+            GIT_TERMINAL_PROMPT=0 bash "$repo/scripts/megamoe_git.sh" --proxy "$proxy" -C "$dep" fetch origin "$pin"
         fi
         git -C "$dep" archive "$pin" include | tar -x -C "$tmp/src/$dep"
     done

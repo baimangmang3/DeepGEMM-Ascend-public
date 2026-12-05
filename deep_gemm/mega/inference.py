@@ -173,13 +173,16 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
-                     timer: torch.Tensor | None = None) -> None:
+                     timer: torch.Tensor | None = None,
+                     before_launch=None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
+    `before_launch` 在 JIT 编译完成之后、融合 launch 之前同步调用，
+    可在当前 stream 排队 sleep-until-tick。各 rank 必须按相同顺序调用。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -195,5 +198,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer
+        rms_weight, rms_eps, low_latency, timer, before_launch
     )
