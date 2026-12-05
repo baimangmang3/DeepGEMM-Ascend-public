@@ -242,6 +242,35 @@ export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 
 `*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
 
+### EP64 Flash policy for POD Union
+
+For the Flash shape (H5120, I2304, 384 routed experts, top-k 6 and one shared expert), opt in with the physical port and host IDs in process-group rank order. Each mapping assigns a distinct ID to each consecutive block of eight ranks. Pass the active per-rank batch size and use the returned Combine flag for the fused launch.
+
+| Tokens per rank | Dispatch | Combine |
+| --- | --- | --- |
+| 32, 64 | Full exchange | MTE |
+| 128, 256 | Full exchange | URMA |
+| 512, 1024 | V5 two-group schedule | URMA |
+| Other sizes | Full exchange | MTE |
+
+V5 enables delayed Combine when both source groups fill whole M-blocks and the results fit in the existing GMM2 ring. Otherwise it uses its fixed M-block schedule.
+
+```python
+sym_buffer, combine_urma = deep_gemm.create_pod_union_flash_buffer(
+    group, num_tokens, union_port_ids=rank_union_ports, rank_hosts=rank_hosts,
+)
+# Fill sym_buffer.x, sym_buffer.x_sf, sym_buffer.topk_idx and sym_buffer.topk_weights.
+deep_gemm.fp8_fp4_mega_moe(
+    y, l1_weights, l2_weights, sym_buffer,
+    shared_l1_weights=shared_l1_weights,
+    shared_l2_weights=shared_l2_weights,
+    low_latency=True if combine_urma else None,
+    combine_urma=combine_urma,
+)
+```
+
+All ranks must construct and use these buffers in the same order. Reuse a buffer for the same per-rank batch size. The existing `SymmBuffer` API continues to default to MTE. To select a phased mode explicitly, pass `union_port_ids` and `union_sync` to `SymmBuffer` and prepare the URMA channels before launching with `combine_urma=True`.
+
 ### HC Prenorm GEMM
 
 Prenorm GEMM for the DeepSeek mHC (Manifold-Constrained Hyper-Connections) module, which nearly saturates the HBM write bandwidth.
