@@ -19,30 +19,32 @@ SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
 
 
-def shell(host, command, *, local):
+def shell(host, command, *, local, container=None):
+    if container:
+        command = shlex.join(['docker', 'exec', '-i', container, 'bash', '-lc', command])
     if local:
         return ['bash', '-lc', command]
     return ['ssh', *SSH_OPTIONS, host,
             shlex.join(['bash', '-lc', command])]
 
 
-def code_shell(host, command, action, snapshot, *, local=False):
-    if not local and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
+def code_shell(host, command, action, snapshot, *, local=False, container=None):
+    if not local and not container and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
         return ['ssh', *SSH_OPTIONS, host, shlex.join([f'ep64-code-{action}', snapshot.name])]
-    return shell(host, command, local=local)
+    return shell(host, command, local=local, container=container)
 
 
 def prepare_code(args, output):
     repo = Path(args.repo)
     revision = subprocess.check_output(['git', '-C', args.repo, 'rev-parse', '--verify', 'HEAD^{commit}'],
                                        text=True).strip()
-    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision, args.python])
+    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision, args.python, args.git_proxy or ""])
     if args.env_file:
         package = f'source {shlex.quote(args.env_file)} && {package}'
     log = output / 'package.log'
     print(f'Preparing {revision[:12]} on node 0; build log: {log}', flush=True)
     with log.open('w') as f:
-        rc = subprocess.run(shell(args.hosts[0], package, local=True), stdout=f, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(shell(args.hosts[0], package, local=True, container=args.container), stdout=f, stderr=subprocess.STDOUT).returncode
     if rc:
         raise RuntimeError(f'Could not package {revision} on node 0; see {log}')
     snapshot = Path(log.read_text().splitlines()[-1])
@@ -52,7 +54,7 @@ def prepare_code(args, output):
 
     def sync(host):
         target = shlex.quote(str(snapshot))
-        probe = subprocess.run(code_shell(host, f'test -d {target}', 'exists', snapshot)).returncode
+        probe = subprocess.run(code_shell(host, f'test -d {target}', 'exists', snapshot, container=args.container)).returncode
         if probe == 0:
             return host, 'cached'
         if probe != 1:
@@ -63,7 +65,7 @@ def prepare_code(args, output):
                              """trap 'rm -rf -- "$tmp"' EXIT""", 'tar -xzf - -C "$tmp"',
                              f'mv -T "$tmp" {target} || test -d {target}'])
         with archive.open('rb') as f:
-            subprocess.run(code_shell(host, install, 'receive', snapshot), stdin=f, check=True)
+            subprocess.run(code_shell(host, install, 'receive', snapshot, container=args.container), stdin=f, check=True)
         return host, 'synced'
 
     with ThreadPoolExecutor(max_workers=len(args.hosts)) as pool:
@@ -80,13 +82,13 @@ def prepare_code(args, output):
             node, host = item
             log = output / f'node{node:02d}_import.log'
             with log.open('w') as f:
-                rc = subprocess.run(code_shell(host, check, 'import', snapshot, local=node == 0),
+                rc = subprocess.run(code_shell(host, check, 'import', snapshot, local=node == 0, container=args.container),
                                     stdout=f, stderr=subprocess.STDOUT).returncode
             if rc:
                 raise RuntimeError(f'{host} could not import packaged DeepGEMM; see {log}')
         list(pool.map(verify_node, enumerate(args.hosts)))
     (output / 'code_sync.json').write_text(json.dumps(
-        dict(commit=revision, snapshot=snapshot.name, nodes={args.hosts[0]: 'source', **states}), indent=2) + '\n')
+        dict(commit=revision, snapshot=snapshot.name, container=args.container, nodes={args.hosts[0]: 'source', **states}), indent=2) + '\n')
     for host, state in states.items():
         print(f'{host}: {state} {revision[:12]}', flush=True)
     return snapshot
@@ -108,7 +110,8 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.timer:
-                test += ['--skip-prof', '--timer-dir', str(stage)]
+                test += ['--skip-prof', '--timer-dir', str(stage), '--clock-align', str(args.clock_align),
+                         '--clock-align-lead-us', str(args.clock_align_lead_us)]
             else:
                 test += ['--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
@@ -127,7 +130,7 @@ def launch(args, output, code):
             command = 'set -e\n' + '\n'.join(setup)
             log = (output / f'node{node:02d}.log').open('wb')
             logs.append(log)
-            jobs[node] = subprocess.Popen(shell(host, command, local=node == 0), stdout=log, stderr=subprocess.STDOUT)
+            jobs[node] = subprocess.Popen(shell(host, command, local=node == 0, container=args.container), stdout=log, stderr=subprocess.STDOUT)
         pending = set(jobs)
         while pending:
             for node in list(pending):
@@ -147,7 +150,7 @@ def launch(args, output, code):
                 pidfile = shlex.quote(str(stages[node] / 'worker.pid'))
                 cmd = f'if read -r p < {pidfile}; then kill -TERM -- "-$p" 2>/dev/null || true; fi'
                 try:
-                    subprocess.run(shell(args.hosts[node], cmd, local=node == 0), timeout=15, check=False)
+                    subprocess.run(shell(args.hosts[node], cmd, local=node == 0, container=args.container), timeout=15, check=False)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
                 if job.poll() is None:
@@ -170,6 +173,18 @@ def verify(args, output):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
                     if path.stat().st_size == 0:
                         raise RuntimeError(f'Empty trace: {path}')
+                with (directory / f'rank{rank:04d}_timer.json').open() as f:
+                    trace = json.load(f)
+                metadata = trace['metadata']
+                if metadata['timer_protocol'] != 4:
+                    raise RuntimeError(f'Expected Recorder protocol 4: {directory}, rank {rank}')
+                alignment = metadata.get('clock_alignment')
+                if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
+                    raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
+                summary.append(dict(tokens_per_rank=bs, rank=rank,
+                                    kernel_us=max(e['dur'] for e in trace['traceEvents']
+                                                  if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
+                                    clock_alignment=alignment))
                 continue
             path = directory / f'rank{rank:04d}_msprof.csv'
             with path.open(newline='') as f:
@@ -188,7 +203,9 @@ def verify(args, output):
                 x = q * (len(ordered) - 1)
                 return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
             summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
-    if summary:
+    if args.timer:
+        (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    elif summary:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['tokens_per_rank', 'ranks', 'iterations', 'p50_us', 'p95_us', 'p99_us'])
@@ -206,6 +223,13 @@ def main():
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
+    parser.add_argument('--container', help='在指定的已有容器内构建和运行；repo/output 路径须在宿主与容器同路径映射')
+    parser.add_argument('--output-dir', type=Path, help='宿主机持久化输出根目录，默认当前目录')
+    parser.add_argument('--ssh-key', type=Path, help='宿主机已有 SSH 私钥路径，不读取或复制密钥内容')
+    parser.add_argument('--git-proxy', default='', help='可选代码/子模块下载代理，默认沿用原 Git 配置')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=1,
+                        help='timer=1 时算子前 sleep-until-tick，默认开启；timer=0 不生效')
+    parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     args = parser.parse_args()
@@ -213,22 +237,50 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
+    if args.ssh_key:
+        SSH_OPTIONS.extend(['-i', str(args.ssh_key.resolve())])
+    if args.output_dir and not args.output_dir.is_absolute():
+        parser.error('--output-dir 必须为绝对路径')
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    root = args.output_dir or Path.cwd()
+    root.mkdir(parents=True, exist_ok=True)
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
     timestamp = time.strftime('%m%d%H%M')
     attempt = 1
     while True:
         repeat = '' if attempt == 1 else f'_run{attempt}'
-        output = Path.cwd() / f'{prefix}{repeat}_{timestamp}'
+        output = root / f'{prefix}{repeat}_{timestamp}'
         try:
             output.mkdir()
             break
         except FileExistsError:
             attempt += 1
-    (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
+    (output / 'config.json').write_text(json.dumps(vars(args), indent=2, default=str) + '\n')
     print(output, flush=True)
-    code = prepare_code(args, output) if len(args.hosts) > 1 else Path(args.repo)
+    if args.container:
+        import uuid
+        marker = '.mount-check-' + uuid.uuid4().hex
+        paths = [str(Path(args.repo)), str(root)]
+        for node, host in enumerate(args.hosts):
+            # 宿主创建、容器验证并回写、宿主再验证，只触及本次 marker。
+            scripts = [
+                (None, "import pathlib,sys\nfor d in sys.argv[2:]:\n"
+                       " p=pathlib.Path(d); p.mkdir(parents=True,exist_ok=True)\n"
+                       " (p/sys.argv[1]).write_text('host')\n"),
+                (args.container, "import pathlib,sys\nfor d in sys.argv[2:]:\n"
+                                 " p=pathlib.Path(d)/sys.argv[1]\n"
+                                 " assert p.read_text()=='host', 'path is not bind-mounted'\n"
+                                 " p.write_text('container')\n"),
+                (None, "import pathlib,sys\nfor d in sys.argv[2:]:\n"
+                       " p=pathlib.Path(d)/sys.argv[1]\n"
+                       " assert p.read_text()=='container', 'path is not shared'\n"
+                       " p.unlink()\n"),
+            ]
+            for container, script in scripts:
+                probe = shlex.join([args.python, '-c', script, marker, *paths])
+                subprocess.run(shell(host, probe, local=node == 0, container=container), check=True)
+    code = prepare_code(args, output)
     launch(args, output, code)
     verify(args, output)
     print(f'All rank results verified in {output}', flush=True)

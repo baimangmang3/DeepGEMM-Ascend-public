@@ -1,52 +1,62 @@
+/* Copyright (c) 2026 TileXR Project.
+ * 用 SDK Recorder 缓存 MegaMoE 的动态事件，缓存满或 kernel 结束时追加到 GM。
+ * 每个 lane 持有一个 writer，全部批次结束后提交一次，Host 等待 stream 完成后收集。
+ */
 #pragma once
 #include <cstdint>
 #include <c_api/asc_simd.h>
 #include <deep_gemm/mega_moe_timer.hpp>
+#define TILEXR_PROFILE_BASIC_C 1
+#define TILEXR_ENABLE_PROFILING 1
+#include <tilexr/profiling/device/recorder.h>
 
 namespace deep_gemm::mega_moe {
 using namespace AscendTimer;
 
 template <bool Enabled>
 class PipelineTimer {
-    __gm__ int64_t* data_;
+    static constexpr uint32_t kCapacity = 256;
+    TileXR::Profiling::Recorder<kCapacity> recorder_;
+    TileXR::Profiling::DirectWriter writer_;
+    __gm__ unsigned char* descriptor_;
     uint32_t lane_;
-    uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+    uint32_t used_ = 0;
+    bool initialized_ = false;
 
-    __aicore__ void write(uint32_t slot, bool end) {
-        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
-                      static_cast<int64_t>(asc_get_system_cycle()));
+    __aicore__ void drain() {
+        if (!initialized_) {
+            writer_.Initialize(descriptor_, lane_);
+            initialized_ = true;
+        }
+        recorder_.Flush(writer_, used_);
+        used_ = 0;
+    }
+
+    __aicore__ void mark(uint32_t event) {
+        if (descriptor_ == nullptr)
+            return;
+        recorder_.RecordAt(used_, event, static_cast<uint64_t>(asc_get_system_cycle()));
+        if (++used_ == kCapacity)
+            drain();
     }
 
 public:
-    __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
-    __aicore__ void start(FixedTiming type) {
-        if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
-            write(type, false);
-    }
-    __aicore__ void end(FixedTiming type) {
-        if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
-            write(type, true);
-    }
+    __aicore__ PipelineTimer(__gm__ int64_t* descriptor, uint32_t lane)
+        : descriptor_(reinterpret_cast<__gm__ unsigned char*>(descriptor)), lane_(lane) {}
+    __aicore__ void start(FixedTiming type) { mark(1 + 2 * static_cast<uint32_t>(type)); }
+    __aicore__ void end(FixedTiming type) { mark(2 + 2 * static_cast<uint32_t>(type)); }
     __aicore__ uint32_t begin(DynamicTimingType type) {
-        if (data_ == nullptr or lane_ >= N_CORE_COUNT or static_cast<uint32_t>(type) >= DYNAMIC_TYPE_COUNT_ENUM)
-            return MAX_DYNAMIC_ITER;
-        const uint32_t index = counts_[type]++;
-        if (index < MAX_DYNAMIC_ITER)
-            write(FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index, false);
-        return index;
+        mark(1 + 2 * (FIXED_TIMING_COUNT + static_cast<uint32_t>(type)));
+        return 0;
     }
-    __aicore__ void finish(DynamicTimingType type, uint32_t index) {
-        if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < DYNAMIC_TYPE_COUNT_ENUM and index < MAX_DYNAMIC_ITER)
-            write(FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index, true);
+    __aicore__ void finish(DynamicTimingType type, uint32_t) {
+        mark(2 + 2 * (FIXED_TIMING_COUNT + static_cast<uint32_t>(type)));
     }
     __aicore__ void flush() {
-        if (data_ == nullptr or lane_ >= N_CORE_COUNT)
+        if (descriptor_ == nullptr)
             return;
-        for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
-            asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + i,
-                          static_cast<int64_t>(counts_[i]));
-        // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。
-        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});
+        drain();
+        writer_.Publish();
     }
 };
 

@@ -12,6 +12,7 @@ import torch.multiprocessing
 
 import deep_gemm
 from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
 from utils import calc_diff
@@ -179,7 +180,7 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None, before_launch=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -188,7 +189,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer)
+            low_latency=low_latency, timer=timer, before_launch=before_launch)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -366,6 +367,7 @@ def test(local_rank, args):
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
     timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
+    clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -425,14 +427,16 @@ def test(local_rank, args):
                 if timer is not None:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
-                    for _ in range(10):
-                        run_timed()
-                    timer.zero_()
-                    sync_before_forward(group)
-                    run_timed()
+                    alignment = None
+                    for iteration in range(11):
+                        if clock_align is not None:
+                            with clock_align.launch(f'case{case_idx}/launch{iteration}') as (alignment, before_launch):
+                                run_timed(before_launch=before_launch)
+                        else:
+                            run_timed()
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
-                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
+                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     dist.barrier(group)
         finally:
@@ -473,6 +477,10 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
+                        help='算子前在当前 stream 调用 sleep-until-tick，默认关闭')
+    parser.add_argument('--clock-align-lead-us', type=int, default=200000,
+                        help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
