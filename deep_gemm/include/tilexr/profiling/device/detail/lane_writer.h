@@ -4,7 +4,7 @@
 #ifndef TILEXR_PROFILING_DETAIL_DEVICE_H
 #define TILEXR_PROFILING_DETAIL_DEVICE_H
 
-#include "../../types.h"
+#include <tilexr/profiling/types.h>
 
 #if defined(TILEXR_PROFILE_BASIC_C) && TILEXR_PROFILE_BASIC_C == 1
 #include <c_api/asc_simd.h>
@@ -12,7 +12,7 @@
 #define TILEXR_PROFILE_GM __gm__
 #define TILEXR_PROFILE_AICORE 1
 #elif defined(__CCE__) && defined(__CCE_IS_AICORE__)
-#include "kernel_operator.h"
+#include <kernel_operator.h>
 #define TILEXR_PROFILE_DEVICE __attribute__((always_inline)) inline __aicore__
 #define TILEXR_PROFILE_GM __gm__
 #define TILEXR_PROFILE_AICORE 1

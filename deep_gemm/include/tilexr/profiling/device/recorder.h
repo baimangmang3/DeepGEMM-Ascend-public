@@ -3,8 +3,8 @@
 // 调用方持有 descriptor 和记录区，等待 stream 完成后读取已提交的记录。
 #ifndef TILEXR_PROFILING_DEVICE_H
 #define TILEXR_PROFILING_DEVICE_H
-#include "detail/lane_writer.h"
-#include "direct_writer.h"
+#include <tilexr/profiling/device/detail/lane_writer.h>
+#include <tilexr/profiling/device/direct_writer.h>
 
 namespace TileXR { namespace Profiling {
 

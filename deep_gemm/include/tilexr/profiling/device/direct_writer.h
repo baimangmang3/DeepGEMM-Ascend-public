@@ -3,7 +3,7 @@
 // Purpose: Expose direct GM markers using the record protocol and completion states in detail/lane_writer.h.
 #ifndef TILEXR_PROFILING_DIRECT_H
 #define TILEXR_PROFILING_DIRECT_H
-#include "detail/lane_writer.h"
+#include <tilexr/profiling/device/detail/lane_writer.h>
 
 namespace TileXR { namespace Profiling {
 
