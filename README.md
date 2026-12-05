@@ -202,7 +202,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。
-两版用同一套 v3 协议。从各自分支在隔离环境重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+对照时两版都用 timer v4。从各自分支在隔离环境重新编译、安装 DeepGEMM，保证 Python、C++ 扩展和 JIT 头文件版本一致。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
@@ -238,9 +238,13 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 204 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 217 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
 
-`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
+`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v4 使用独立的 raw 格式，解码 v2/v3 raw 时需要对应版本的解析器。
+
+v4 记录 AIV1 调度轮询和组切换排空，并记录最终归约的轮询区间。轮询区间可包含发射或搬运阶段，查看 JSON 中的瞬时标记及其 duration_us 或 CSV 中的起止 cycle。Dispatch wait/issue/sync 与 routed GMM1 issue 每类事件每核的前 256 条带有 routed_tile，Dispatch issue 另外记录 dispatch_rows。
+
+需要测打点开销时，用相同的配置分别跑有无 --profile-timer 的两轮。--profile-timer 让每次 fused profiling 都开启 v4；--timer-dir 单独启用时仅采集流水。
 
 ### EP64 Flash policy for POD Union
 

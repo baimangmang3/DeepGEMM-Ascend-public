@@ -371,6 +371,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         0 : final_reduce_stages<kWorkspace, rmsnorm_type>();
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     // 这段包含轮询、预取和归约发射，不是纯等待。
+    timer.start(AIV_FINAL_REDUCE_POLL);
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
         const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
@@ -394,6 +395,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
     });
 
+    timer.end(AIV_FINAL_REDUCE_POLL);
     // Empty ranks also wait for peer writes before the next invocation reuses scratch
     timer.start(AIV_FINAL_CROSS_RANK_WAIT);
     for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
@@ -761,6 +763,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(num_issued_gemms_ptr, ++ num_issued_gemms);
         // Issued is a scheduling credit, not FIX retirement.
         timer.finish(gemm_event, gemm_trace);
+        if constexpr (kTimer) {
+            if (not is_shared and is_linear1)
+                timer.annotate(AIC_GMM1_ISSUE, gemm_trace, pool_block_idx);
+        }
     }
     timer.start(AIC_END_SYNC);
     if constexpr (kHasSharedExperts)
@@ -1051,6 +1057,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
                 timer.finish(AIV_DISPATCH_WAIT, trace);
+                timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
 
@@ -1126,6 +1133,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 store_route(pool_m_idx + kNumAICores, second_metadata);
             timer.finish(AIV_DISPATCH_ISSUE, trace);
+            timer.annotate(AIV_DISPATCH_ISSUE, trace, pull.pool_block_idx, rows);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -1133,6 +1141,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
+                timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
             }
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
@@ -1397,6 +1406,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_store_dev(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.get_ptr(buffer, rank_idx), (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()), published_prefix);
     };
 
+    uint32_t sched_poll = MAX_DYNAMIC_ITER;
+    bool sched_polling = false;
+    const auto close_sched_poll = [&]() __aicore__ {
+        if constexpr (kTimer) {
+            if (sched_polling) {
+                timer.finish(AIV1_SCHED_POLL, sched_poll);
+                sched_polling = false;
+            }
+        }
+    };
     const auto drain_group = [&]() __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
         submit_urma();
@@ -1433,6 +1452,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             return;
 
         // 沿用 V2 的单 AIV1 排空。其他 AIV1 的阶段独立推进。
+        close_sched_poll();
+        TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
         drain_group();
         lag_phase = static_cast<PodLagPhase>(static_cast<uint32_t>(lag_phase) + 1);
     };
@@ -1453,6 +1474,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         if (pull.pool_block_idx != v4_end or ((not v4_mixed or v4_pass != 0) and push.pool_block_idx != v4_end))
             return;
+        close_sched_poll();
+        TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
         drain_group();
         if (v4_mixed and v4_pass == 0) {
             pull.expert = v4_pull_begin;
@@ -1479,6 +1502,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {
+                close_sched_poll();
+                TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
                 drain_group();
                 phase0_released = true;
             }
@@ -1500,6 +1525,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks) {
+            close_sched_poll();
             return true;
         }
 
@@ -1519,8 +1545,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
-            if (not progressed)
+            if (not progressed) {
+                if constexpr (kTimer) {
+                    if (not sched_polling) {
+                        sched_poll = timer.begin(AIV1_SCHED_POLL);
+                        sched_polling = true;
+                    }
+                }
                 comm::backoff();
+            } else
+                close_sched_poll();
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
