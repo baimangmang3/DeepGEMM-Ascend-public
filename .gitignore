@@ -27,7 +27,3 @@ export_only_prof_dir
 profiling/
 .megamoe-runs/
 megamoe_ep*_timer[01]_*/
-
-# Vendored TileXR profiling SDK
-!deep_gemm/include/tilexr/profiling/
-!deep_gemm/include/tilexr/profiling/**

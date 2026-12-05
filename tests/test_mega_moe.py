@@ -115,6 +115,7 @@ class MegaMoECase:
                  out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
+        self.clock_align = None
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
@@ -182,6 +183,12 @@ class MegaMoECase:
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None, before_launch=None):
+        if self.clock_align is not None and before_launch is None:
+            with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
+                return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
+                                      low_latency, timer, before_launch=aligned_launch)
+        if timer is not None:
+            timer.zero_()
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -405,6 +412,7 @@ def test(local_rank, args):
             finally:
                 deep_gemm._C.set_dry_run(False)
             dist.barrier(group)
+            case.clock_align = clock_align
             for _, _, _, num_tokens, _, _, _ in configs:
                 case_idx += 1
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
@@ -438,7 +446,7 @@ def test(local_rank, args):
                     result_root = args.timer_dir if timer is not None else args.samples_dir
                     trace_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                     if timer is not None:
-                        # copy 等待当前 stream 完成，timer-off 不分配或读取 Recorder。
+                        # copy 等待当前 stream 完成后解码原生 timer。
                         count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
                         print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:

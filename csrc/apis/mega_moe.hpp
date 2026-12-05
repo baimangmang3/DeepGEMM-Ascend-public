@@ -242,13 +242,7 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .prepare_launch = [&] {
-            // 编译后清状态，再排队时钟对齐和融合 kernel。
-            if (timer.has_value())
-                timer->slice(0, AscendTimer::COUNTS_OFFSET / 8).zero_();
-            if (before_launch)
-                before_launch();
-        },
+        .before_launch = before_launch,
     });
 }
 

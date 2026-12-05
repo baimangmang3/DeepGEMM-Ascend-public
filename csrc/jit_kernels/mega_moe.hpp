@@ -23,7 +23,7 @@ struct MegaMoEArgs {
     float rms_eps;
     std::optional<bool> low_latency;
     int64_t* timer;
-    std::function<void()> prepare_launch;
+    std::function<void()> before_launch;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -62,9 +62,9 @@ static void __instantiate() {{
     }
     const auto kernel = jit->compile("mega_moe", code);
 
-    // 编译后清状态，再排队时钟对齐和融合 kernel。
-    if (args.prepare_launch)
-        args.prepare_launch();
+    // 编译完成后排队时钟对齐，紧接融合 kernel。
+    if (args.before_launch)
+        args.before_launch();
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,

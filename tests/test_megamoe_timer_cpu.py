@@ -24,11 +24,11 @@ class Raw:
             self.data.update({
                 base: 1000,
                 base + 1: 6000,
-                base + timer.VERSION_OFFSET: timer.LEGACY_PROTOCOL_VERSION,
+                base + timer.VERSION_OFFSET: timer.TIMER_PROTOCOL_VERSION,
             })
 
     def __len__(self):
-        return timer.LEGACY_BUFFER_SIZE
+        return timer.TOTAL_BUFFER_SIZE
 
     def __getitem__(self, index):
         return self.data.get(index, 0)
@@ -39,35 +39,6 @@ class Raw:
         self.data[count_idx] = count
         offset = lane * timer.COUNTERS_PER_CORE + (len(timer.FIXED_NAMES) + event_type * timer.MAX_DYNAMIC_ITER) * 2
         self.data[offset], self.data[offset + 1] = start, end
-
-
-class RecorderRaw:
-    """用稀疏数据构造 ABI 2 trace，无需分配 72 MiB payload。"""
-    def __init__(self):
-        self.data = {}
-        for i, value in enumerate([2, 88, 1, timer.N_CORE_COUNT, timer.RECORDS_PER_LANE,
-                                   timer.RECORDS_PER_LANE, 16, 0]):
-            self.u32(i * 4, value)
-        for lane in range(timer.N_CORE_COUNT):
-            self.records(lane, [(1, 1000), (2, 6000)])
-
-    def u32(self, offset, value):
-        shift = 32 * ((offset % 8) // 4)
-        index = offset // 8
-        self.data[index] = (self.data.get(index, 0) & ~(0xffffffff << shift)) | (value << shift)
-
-    def records(self, lane, events):
-        self.u32(timer.COUNTS_OFFSET + lane * 64, len(events))
-        self.u32(timer.STATES_OFFSET + lane * 64, 2)
-        for slot, (event_id, cycle) in enumerate(events):
-            self.u32(timer.EVENT_IDS_OFFSET + (lane * timer.RECORDS_PER_LANE + slot) * 4, event_id)
-            self.data[timer.TIMESTAMPS_OFFSET // 8 + lane * timer.RECORDS_PER_LANE + slot] = cycle
-
-    def __len__(self):
-        return timer.TOTAL_BUFFER_SIZE
-
-    def __getitem__(self, index):
-        return self.data.get(index, 0)
 
 
 class TimerTests(unittest.TestCase):
@@ -106,6 +77,7 @@ class TimerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'clock reference mismatch'):
                 runner.verify(args, output)
 
+
     def test_rank_range_uses_matching_iterations(self):
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         runner_spec = importlib.util.spec_from_file_location('ep64_runner', runner_path)
@@ -117,32 +89,61 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['slowest_rank_us']['p50'], 61.)
         self.assertEqual([r['slowest_rank'] for r in result['iterations']], [1, 1])
 
-    def test_recorder_pairing_and_aligned_export(self):
-        raw = RecorderRaw()
-        family = len(timer.FIXED_NAMES) + timer.DYNAMIC_NAMES.index('AIC_GMM1_ISSUE')
-        begin = 1 + 2 * family
-        raw.records(0, [(1, 1000), (begin, 1500), (begin + 1, 2000),
-                        (begin, 2500), (begin + 1, 3000), (2, 6000)])
-        alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=20)
-        with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(raw, directory, clock_alignment=alignment), 98)
-            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], 4)
-        self.assertEqual(trace['metadata']['clock_alignment'], alignment)
-        event = next(e for e in trace['traceEvents'] if e['name'] == 'AIC_GMM1_ISSUE_1')
-        self.assertEqual((event['ts'], event['dur']), (1.7, .5))
 
-    def test_recorder_rejects_loss_incomplete_state_and_unpaired_events(self):
-        for offset, value in [(timer.DROPPED_OFFSET, 1), (timer.STATES_OFFSET, 1),
-                              (timer.COUNTS_OFFSET, timer.RECORDS_PER_LANE + 1)]:
-            raw = RecorderRaw()
-            raw.u32(offset, value)
-            with self.assertRaisesRegex(ValueError, 'incomplete/truncated'):
-                timer.decode(raw)
-        raw = RecorderRaw()
-        raw.records(0, [(1, 1000), (4, 2000), (2, 6000)])
-        with self.assertRaisesRegex(ValueError, 'unexpected event|unpaired'):
-            timer.decode(raw)
+    def test_fused_clock_callback_follows_timer_reset_without_double_alignment(self):
+        from contextlib import contextmanager
+        from types import MethodType, SimpleNamespace
+        source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')
+        cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == 'MegaMoECase')
+        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'run_fused')
+        events = []
+        class Clock:
+            @contextmanager
+            def launch(self, _operation):
+                events.append('context')
+                yield {}, lambda: events.append('sleep')
+                events.append('validated')
+        def native(*_args, **kwargs):
+            if kwargs['before_launch'] is not None:
+                kwargs['before_launch']()
+            events.append('kernel')
+        scope = dict(deep_gemm=SimpleNamespace(fp8_fp4_mega_moe=native))
+        exec(compile(ast.Module(body=[method], type_ignores=[]), 'run_fused', 'exec'), scope)
+        case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
+                               transformed_l1_weights=None, transformed_l2_weights=None,
+                               transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
+                               buffer=None, activation_clamp=10)
+        case.run_fused = MethodType(scope['run_fused'], case)
+        buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
+        self.assertIs(case.run_fused(timer=buffer), case.y)
+        self.assertEqual(events, ['context', 'zero', 'sleep', 'kernel', 'validated'])
+        events.clear()
+        case.run_fused(before_launch=lambda: events.append('supplied'))
+        self.assertEqual(events, ['supplied', 'kernel'])
+        events.clear()
+        case.clock_align = None
+        case.run_fused()
+        self.assertEqual(events, ['kernel'])
+
+    def test_clock_offset_uses_minimum_valid_rtt(self):
+        source = TIMER_MODULE.with_name('clock_align.py').read_text(encoding='utf-8')
+        function = next(n for n in ast.parse(source).body
+                        if isinstance(n, ast.FunctionDef) and n.name == 'estimate_offset')
+        scope = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), 'estimate_offset', 'exec'), scope)
+        self.assertEqual(scope['estimate_offset']([(100, 220, 230, 120), (200, 306, 308, 210)]), (102, 4))
+        self.assertEqual(scope['estimate_offset']([(200, 100, 104, 210)]), (-103, 3))
+        self.assertIsNone(scope['estimate_offset']([(100, 200, 210, 120), (0, 0, 0, 0)]))
+
+    def test_native_trace_supports_shared_clock_reference(self):
+        alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=1)
+        with TemporaryDirectory() as directory:
+            self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        self.assertEqual(trace['metadata']['timer_protocol'], 3)
+        self.assertEqual(trace['metadata']['clock_alignment'], alignment)
+        first = next(e for e in trace['traceEvents'] if e['ph'] == 'X')
+        self.assertEqual((first['ts'], first['dur']), (.2, 5.))
 
     def test_flash_ep64_simulation_routes_balance_across_ep8(self):
         # Load just the pure routing function; the benchmark module imports torch_npu.
@@ -171,7 +172,7 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(timer.export_trace(raw, directory, 12), 99)
             stem = Path(directory) / 'rank0012_timer'
             result = json.loads(stem.with_suffix('.json').read_text())
-            self.assertEqual(result['metadata']['timer_protocol'], timer.LEGACY_PROTOCOL_VERSION)
+            self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
             by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] == 'X'}
             wait = by_name['AIV_SHARED_GMM2_WAIT_0']
             self.assertEqual((wait['cat'], wait['tid'], wait['ts'], wait['dur']), ('native_wait', 2, 3.5, .5))
@@ -186,7 +187,7 @@ class TimerTests(unittest.TestCase):
         raw.data[timer.VERSION_OFFSET] = 2
         with self.assertRaisesRegex(ValueError, 'timer version'):
             timer.decode(raw)
-        raw.data[timer.VERSION_OFFSET] = timer.LEGACY_PROTOCOL_VERSION
+        raw.data[timer.VERSION_OFFSET] = timer.TIMER_PROTOCOL_VERSION
         raw.event(2, 'AIV_DISPATCH_ISSUE', 1600, 1800, timer.MAX_DYNAMIC_ITER + 1)
         with self.assertRaisesRegex(ValueError, 'truncated'):
             timer.decode(raw)

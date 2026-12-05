@@ -82,7 +82,7 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([] { return std::make_shared<R
 inline void init_jit(const std::string& version, const std::string& library_root_path) {
     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
     const auto include_dir = library_root / "include";
-    const deep_jit::Config config(library_root, "DG", version, {include_dir}, {"deep_gemm/", "tilexr/"});
+    const deep_jit::Config config(library_root, "DG", version, {include_dir}, {"deep_gemm/"});
 
     jit = deep_jit::LazyInit<AscendJIT>([config] {
         auto jit_runtime = std::make_shared<AscendJIT>(config);

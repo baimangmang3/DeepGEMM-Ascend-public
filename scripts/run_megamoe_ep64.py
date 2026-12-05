@@ -110,13 +110,13 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.timer or args.measure_timer:
-                test += ['--skip-prof', '--timer-dir' if args.timer else '--samples-dir', str(stage),
-                         '--clock-align', str(args.clock_align),
-                         '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                test += ['--skip-prof', '--timer-dir' if args.timer else '--samples-dir', str(stage)]
                 if args.measure_timer:
                     test += ['--measure-timer']
             else:
                 test += ['--samples-dir', str(stage)]
+            test += ['--clock-align', str(args.clock_align),
+                     '--clock-align-lead-us', str(args.clock_align_lead_us)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
                    f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
             setup = []
@@ -202,8 +202,8 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] != 4:
-                    raise RuntimeError(f'Expected Recorder protocol 4: {directory}, rank {rank}')
+                if metadata['timer_protocol'] != 3:
+                    raise RuntimeError(f'Expected native timer protocol 3: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
@@ -271,8 +271,8 @@ def main():
     parser.add_argument('--output-dir', type=Path, help='宿主机持久化输出根目录，默认当前目录')
     parser.add_argument('--ssh-key', type=Path, help='宿主机已有 SSH 私钥路径，不读取或复制密钥内容')
     parser.add_argument('--git-proxy', default='', help='可选代码/子模块下载代理，默认沿用原 Git 配置')
-    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=1,
-                        help='timer=1 或 --measure-timer 时算子前 sleep-until-tick，默认开启')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
+                        help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')

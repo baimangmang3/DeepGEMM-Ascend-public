@@ -181,7 +181,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    `before_launch` 在 JIT 编译和 Recorder 状态清零之后、融合 launch 之前同步调用，
+    `before_launch` 在 JIT 编译完成之后、融合 launch 之前同步调用，
     可在当前 stream 排队 sleep-until-tick。各 rank 必须按相同顺序调用。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None

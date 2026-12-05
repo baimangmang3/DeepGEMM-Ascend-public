@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// TileXR Recorder 协议与缓冲区布局。
-constexpr int TIMER_PROTOCOL_VERSION = 4;
+// Protocol v3: November DS pipeline; v2 event layouts are incompatible.
+constexpr int TIMER_PROTOCOL_VERSION = 3;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -32,14 +32,15 @@ enum DynamicTimingType {
     AIV_REDUCE_ISSUE,
     DYNAMIC_TYPE_COUNT_ENUM
 };
-// TileXR Recorder 协议与缓冲区布局。
+// Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
+// counts on overflow so the host rejects partial traces (e.g. skewed routing).
+constexpr int MAX_DYNAMIC_ITER = 8192;
 constexpr int N_CORE_COUNT = 96;
-constexpr int RECORDS_PER_LANE = 65536;
-constexpr int DESCRIPTOR_BYTES = 128;
-constexpr int TIMESTAMPS_OFFSET = DESCRIPTOR_BYTES;
-constexpr int EVENT_IDS_OFFSET = TIMESTAMPS_OFFSET + N_CORE_COUNT * RECORDS_PER_LANE * 8;
-constexpr int COUNTS_OFFSET = EVENT_IDS_OFFSET + N_CORE_COUNT * RECORDS_PER_LANE * 4;
-constexpr int DROPPED_OFFSET = COUNTS_OFFSET + N_CORE_COUNT * 64;
-constexpr int STATES_OFFSET = DROPPED_OFFSET + N_CORE_COUNT * 64;
-constexpr int TOTAL_BUFFER_SIZE = (STATES_OFFSET + N_CORE_COUNT * 64) / 8;
+constexpr int COUNTERS_PER_CORE =
+    ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
+constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
+constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
+constexpr int TOTAL_BUFFER_SIZE = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
+constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
+static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
 }
