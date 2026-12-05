@@ -183,6 +183,17 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
+LL combine 默认传 BF16。使用优化 MXFP8 时，在各节点的 `--env-file` 中加入以下两行。AIV1 对每条 routed 输出按 32 个 hidden 元素一组量化，整行 data 和 scale 合在一次发送中。H=5120 时每行发送 5,280 B，共享专家输出沿用 BF16。只设置第一项可使用普通 MXFP8 路径。
+
+```bash
+export DG_MEGA_MOE_LL_COMBINE=mxfp8
+export DG_LL_FP8_COMBINE=1
+```
+
+MXFP8 sender 在 hidden 为 128 的倍数时默认并行处理四个 MX32 组。H=5120 的优化 MXFP8 路径可在上述两项设置之外加上 `export DG_LL_COMBINE_STAGED_QUANT=1`，用已有的 256 B 暂存区分两段计算每行 scale，再广播倒数并以 BF16 缩放和裁剪。设为 `0` 可对照原分组量化，BS256 和 BS1024 均可测试。
+
+交错行发送只在优化 MXFP8 的 EP64、实际和注册容量均为 256、H=5120、384 个专家、Top-6、一个共享专家、BF16 输出且关闭 RMSNorm 时生效。`DG_LL_COMBINE_OPTIMIZED_SEND=0` 关闭交错发送并默认关闭分组量化，`DG_LL_COMBINE_GROUPED_QUANT` 可独立覆盖分组设置。分段量化要求分组量化开启。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
@@ -201,8 +212,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。
-两版用同一套 v3 协议。从各自分支在隔离环境重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+本分支采集 v6，离线解码器也支持已归档的 v3 和 v5 raw。切换版本后重新构建原生扩展，使用同一 checkout 中的 Python、C++ 扩展和 JIT 头文件。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
@@ -238,9 +248,11 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 204 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。v6 每个 rank 的设备 buffer 约 324 MiB，每个逻辑核、每类动态事件上限 8192 条。默认 `timer=None`，JIT 使用关闭打点的特化。
 
-`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
+`AIV_COMBINE_BLOCK` 从本核首次观察到 routed M 块就绪，到本核该块最后一笔 MTE3 发送完成。CSV 的 `pool_m_block` 列保留 rank 内块号。默认导出完整 CSV 和 JSON；运行 `python3 deep_gemm/mega/timer.py rank0000_timer.csv --out-dir grouped` 可生成按 AI Core 分组、隐藏 kernel 包络和 WAIT 的流水图。需要区分 reduce 等待与向量执行时，采集前在各节点设置 `DG_LL_COMBINE_PROFILE_SYNC=1`；此诊断会在 timer-on 路径增加同步。
+
+`*_ISSUE` 记录 Scalar 发出指令的区间。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止。共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待。
 
 ### HC Prenorm GEMM
 

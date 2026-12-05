@@ -8,6 +8,25 @@
 
 namespace deep_gemm::mega_moe::layout {
 
+// Preserve the production specializations' IDs from the AIV1 branch.
+enum class CombineWireFormat { BFloat16 = 0, MxFp8 = 2, MxFp8Optimized = 3 };
+
+constexpr uint32_t kCombineMxGroup = 32;
+constexpr uint32_t kCombineScaleScratchBytes = 256;
+
+__aicore__ constexpr bool is_combine_mxfp8(CombineWireFormat format) {
+    return format == CombineWireFormat::MxFp8 or format == CombineWireFormat::MxFp8Optimized;
+}
+
+__aicore__ constexpr bool supports_inplace_combine(uint32_t hidden) {
+    return hidden >= kCombineScaleScratchBytes and hidden % 128 == 0 and
+        hidden <= kCombineScaleScratchBytes * kCombineMxGroup;
+}
+
+__aicore__ constexpr uint32_t combine_mxfp8_row_bytes(uint32_t hidden) {
+    return hidden + aligned(hidden / kCombineMxGroup, kDataBlockBytes);
+}
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;

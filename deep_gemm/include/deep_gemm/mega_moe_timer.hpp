@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// Protocol v3: November DS pipeline; v2 event layouts are incompatible.
-constexpr int TIMER_PROTOCOL_VERSION = 3;
+// v6 replaces the row-issue slot with a completed sender block. Keep the v5 buffer size.
+constexpr int TIMER_PROTOCOL_VERSION = 6;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -28,8 +28,19 @@ enum DynamicTimingType {
     AIV_SHARED_SWIGLU_ISSUE,
     AIV_COMBINE_WAIT,
     AIV_SHARED_GMM2_WAIT,
-    AIV_COMBINE_ISSUE,
+    AIV_COMBINE_BLOCK,
     AIV_REDUCE_ISSUE,
+    // Former per-row sender slots are reserved for the layout shared with v5.
+    AIV_COMBINE_LOAD_ISSUE,
+    AIV_COMBINE_QUANT_ISSUE,
+    AIV_COMBINE_PUSH_ISSUE,
+    AIV_COMBINE_RECV_ISSUE,
+    AIV_COMBINE_DEQUANT_REDUCE_ISSUE,
+    AIV_COMBINE_WRITEBACK_ISSUE,
+    AIV_COMBINE_QUANT_READY_WAIT,
+    AIV_COMBINE_QUANT_VECTOR,
+    AIV_COMBINE_REDUCE_READY_WAIT,
+    AIV_COMBINE_REDUCE_VECTOR,
     DYNAMIC_TYPE_COUNT_ENUM
 };
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
