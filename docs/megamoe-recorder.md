@@ -34,3 +34,11 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 \
 输出包含 package/import/worker 日志、`config.json`、`code_sync.json`、每 rank CSV/JSON、`timer_summary.json`。远端暂存位于已映射源码目录 `.megamoe-runs`，成功后汇总到 node0 输出目录。`kernel_us` 是一次捕获的 lane envelope 最大值，不是 profiling 开关的统计性能对比。
 
 本地验证包括解码回归、C++ CPU stub 的跨批次/短尾/重复 launch、Python/Bash 语法。绿区 CANN 构建和八机 EP64 结果需单独记录，未完成前不宣称实机通过。
+
+## 时钟对齐前后的耗时极差
+
+使用同一提交、相同八机和 Recorder 开启状态，分别运行 `--timer 1 --measure-timer --clock-align 0` 与 `--timer 1 --measure-timer --clock-align 1`。建议按 off/on/on/off 顺序交叉运行，保留全部样本。该额外采样默认关闭，不改变原入口的 10 次预热和第 11 次 trace 导出。
+
+每组额外进行 10 次预热、30 次正式采样；两种模式均保留相同 all-reduce barrier、L2 flush 和 msprof 设置。每次 clock-on 的校准/sleep 都通过 native 回调排在融合 task 之前，PMU 只选择 `mega_moe_impl`，不把校准、sleep 或 host 等待计入融合 task 耗时。该 PMU task duration 包括 kernel 尾部 flush/Publish，与 trace envelope 不同。
+
+保存每 rank 的 `rankXXXX_msprof.csv` 和 `rankXXXX_clock_samples.json`。`kernel_distributions.json` 按同一 iteration 的全部 rank 计算 `max(duration)-min(duration)`，输出每轮值及极差分布 min/p50/p95/max，同时输出最慢 rank 耗时分布。clock-on 验证每个正式 iteration 的所有 rank 使用同一个 reference；耗时比较不相减不同设备的绝对时间戳。

@@ -1,6 +1,7 @@
 import argparse
 from functools import partial
 import importlib.util
+import json
 import os
 from itertools import groupby, product
 from pathlib import Path
@@ -438,6 +439,27 @@ def test(local_rank, args):
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                     count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
+                    if args.measure_timer:
+                        measured_clocks = []
+
+                        def measured_forward():
+                            sync_before_forward(group)
+                            if clock_align is not None:
+                                with clock_align.launch(f'case{case_idx}/measure') as (info, before_launch):
+                                    run_timed(before_launch=before_launch)
+                                measured_clocks.append(info)
+                            else:
+                                run_timed()
+                                measured_clocks.append(None)
+
+                        # 同名融合 task 的主 PMU duration 包括尾部 flush，排除 sleep/校准。
+                        sample = trace_dir / f'rank{rank:04d}_msprof.csv'
+                        bench_msprof(measured_forward, kernel_names='mega_moe_impl',
+                                     num_warmups=10, num_tests=30, backend='fast',
+                                     barrier_comm_profiling=True, sample_csv=sample)
+                        (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
+                            dict(clock_align=bool(clock_align), timer=1, warmups=10,
+                                 measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')
                     dist.barrier(group)
         finally:
             case.destroy()
@@ -477,6 +499,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--measure-timer', action='store_true',
+                        help='额外采集 10 轮预热、30 轮 timer-on 融合 task PMU 耗时，默认关闭')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='算子前在当前 stream 调用 sleep-until-tick，默认关闭')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
@@ -486,6 +510,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.measure_timer and args.timer_dir is None:
+        parser.error('--measure-timer requires --timer-dir')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

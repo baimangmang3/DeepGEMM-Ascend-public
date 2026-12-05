@@ -71,6 +71,17 @@ class RecorderRaw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_rank_range_uses_matching_iterations(self):
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_runner', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        result = runner.summarize_rank_samples([[10., 100.], [20., 102.], [13., 99.]])
+        self.assertEqual([r['range_us'] for r in result['iterations']], [10., 3.])
+        self.assertEqual(result['rank_range_us']['p50'], 6.5)
+        self.assertEqual(result['slowest_rank_us']['p50'], 61.)
+        self.assertEqual([r['slowest_rank'] for r in result['iterations']], [1, 1])
+
     def test_recorder_pairing_and_aligned_export(self):
         raw = RecorderRaw()
         family = len(timer.FIXED_NAMES) + timer.DYNAMIC_NAMES.index('AIC_GMM1_ISSUE')

@@ -112,6 +112,8 @@ def launch(args, output, code):
             if args.timer:
                 test += ['--skip-prof', '--timer-dir', str(stage), '--clock-align', str(args.clock_align),
                          '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                if args.measure_timer:
+                    test += ['--measure-timer']
             else:
                 test += ['--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
@@ -161,11 +163,35 @@ def launch(args, output, code):
             log.close()
 
 
+def distribution(values):
+    ordered = sorted(values)
+    def percentile(q):
+        x = q * (len(ordered) - 1)
+        return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
+    return dict(min=ordered[0], p50=percentile(.5), p95=percentile(.95), max=ordered[-1])
+
+
+def summarize_rank_samples(samples):
+    """按相同 iteration 计算 rank 极差，不能用 pooled 全局 max-min 代替。"""
+    iterations = []
+    for index, durations in enumerate(zip(*samples), 1):
+        fastest, slowest = min(durations), max(durations)
+        iterations.append(dict(iteration=index, min_us=fastest, max_us=slowest,
+                               range_us=slowest-fastest,
+                               fastest_rank=durations.index(fastest), slowest_rank=durations.index(slowest)))
+    return dict(iterations=iterations, rank_range_us=distribution([r['range_us'] for r in iterations]),
+                slowest_rank_us=distribution([r['max_us'] for r in iterations]),
+                all_rank_duration_us=distribution([x for row in samples for x in row]))
+
+
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary = []
+    timings = []
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
+        measured_ranks = []
+        references = None
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
             if args.timer:
@@ -185,6 +211,23 @@ def verify(args, output):
                                     kernel_us=max(e['dur'] for e in trace['traceEvents']
                                                   if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
                                     clock_alignment=alignment))
+                if args.measure_timer:
+                    with (directory / f'rank{rank:04d}_msprof.csv').open(newline='') as f:
+                        rows = list(csv.DictReader(f))
+                    if [int(r['iteration']) for r in rows] != list(range(1, 31)):
+                        raise RuntimeError(f'Expected 30 timer-on PMU samples: {directory}, rank {rank}')
+                    durations = [float(r['duration_us']) for r in rows]
+                    if any(not math.isfinite(x) or x <= 0 for x in durations):
+                        raise RuntimeError(f'Invalid PMU duration: {directory}, rank {rank}')
+                    measured_ranks.append(durations)
+                    clocks = json.loads((directory / f'rank{rank:04d}_clock_samples.json').read_text())
+                    if clocks['timer'] != 1 or clocks['clock_align'] != bool(args.clock_align) or len(clocks['samples']) != 30:
+                        raise RuntimeError(f'Measurement configuration mismatch: {directory}, rank {rank}')
+                    if args.clock_align:
+                        local = [r['reference_cycle'] for r in clocks['samples']]
+                        if references is not None and references != local:
+                            raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
+                        references = local
                 continue
             path = directory / f'rank{rank:04d}_msprof.csv'
             with path.open(newline='') as f:
@@ -196,6 +239,10 @@ def verify(args, output):
                 if not math.isfinite(us) or us <= 0:
                     raise RuntimeError(f'Invalid duration in {path}, iteration {i+1}')
                 maxima[i] = max(maxima[i], us)
+        if args.timer and args.measure_timer:
+            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+                                clock_align=bool(args.clock_align), timer=1,
+                                **summarize_rank_samples(measured_ranks)))
         if not args.timer:
             ordered = sorted(maxima)
             # Linear interpolation over the 30 per-iteration slowest ranks.
@@ -203,6 +250,8 @@ def verify(args, output):
                 x = q * (len(ordered) - 1)
                 return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
             summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
+    if timings:
+        (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
     if args.timer:
         (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     elif summary:
@@ -216,6 +265,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
+    parser.add_argument('--measure-timer', action='store_true',
+                        help='timer=1 时额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，默认关闭')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
@@ -237,6 +288,8 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
+    if args.measure_timer and not args.timer:
+        parser.error('--measure-timer requires --timer 1')
     if args.ssh_key:
         SSH_OPTIONS.extend(['-i', str(args.ssh_key.resolve())])
     if args.output_dir and not args.output_dir.is_absolute():
