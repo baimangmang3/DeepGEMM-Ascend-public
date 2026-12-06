@@ -1,5 +1,6 @@
 import argparse
 from functools import partial
+import hashlib
 import importlib.util
 import json
 import os
@@ -370,6 +371,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    record_comparison = (args.samples_dir is not None and args.routing == 'balanced'
+                         and num_ranks == 64 and args.low_latency is True)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -461,6 +464,16 @@ def test(local_rank, args):
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                if record_comparison:
+                    case.y.fill_(float('nan'))
+                    counts = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
+                    sync_before_forward(group)
+                    actual = case.run_fused(cumulative_local_expert_recv_stats=counts, low_latency=args.low_latency)
+                    if not (torch.isfinite(actual).all().item() and counts.eq(num_tokens).all().item()):
+                        raise RuntimeError(f'Rank {rank} BS={num_tokens}: nonfinite output or incorrect expert counts')
+                    digest = hashlib.sha256(actual.view(torch.int16).cpu().numpy().tobytes()).hexdigest()
+                    print(f'\nPR10 check BS={num_tokens} rank={rank} Combine={policies[case_config].backend} '
+                          f'output_sha256={digest}', flush=True)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
