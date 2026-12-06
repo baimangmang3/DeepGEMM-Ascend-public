@@ -39,6 +39,14 @@ public:
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < DYNAMIC_TYPE_COUNT_ENUM and index < MAX_DYNAMIC_ITER)
             write(FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index, true);
     }
+    __aicore__ void annotate(DynamicTimingType type, uint32_t index, uint32_t routed_tile, uint32_t rows = 1) {
+        // Keep these four offsets in the same order as TAG_FAMILIES in timer.py.
+        const int family = type == AIV_DISPATCH_WAIT ? 0 : type == AIV_DISPATCH_ISSUE ? 1 :
+            type == AIV_DISPATCH_SYNC ? 2 : type == AIC_GMM1_ISSUE ? 3 : -1;
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and index < MAX_TAGGED_ITER and family >= 0)
+            asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
+                          (static_cast<int64_t>(routed_tile) + 1) * 2 + (rows - 1));
+    }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
@@ -58,6 +66,7 @@ public:
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
+    __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t, uint32_t = 1) {}
     __aicore__ void flush() {}
 };
 

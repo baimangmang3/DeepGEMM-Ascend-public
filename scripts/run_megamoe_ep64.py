@@ -210,14 +210,13 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] != 3:
-                    raise RuntimeError(f'Expected native timer protocol 3: {directory}, rank {rank}')
+                if metadata['timer_protocol'] != 4:
+                    raise RuntimeError(f'Expected native timer protocol 4: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
                 summary.append(dict(tokens_per_rank=bs, rank=rank,
-                                    kernel_us=max(e['dur'] for e in trace['traceEvents']
-                                                  if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
+                                    kernel_us=metadata['kernel_span_us'],
                                     clock_alignment=alignment))
             if args.measure_timer or not args.timer:
                 path = directory / f'rank{rank:04d}_msprof.csv'

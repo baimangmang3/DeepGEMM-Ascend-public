@@ -28,8 +28,16 @@ namespace py = pybind11;
 
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
+                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
+                                       uint32_t pod_union_sync) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
+    const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
+    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
+                   union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
+                   union_sync == layout::PodUnionSync::kV5,
+                   "Invalid POD Union sync mode {}", pod_union_sync);
+    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
+                   "POD Union phases require EP32 or EP64");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
@@ -41,7 +49,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden}};
+                              num_topk, hidden, intermediate_hidden, union_sync}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -49,33 +57,52 @@ struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
+    std::shared_ptr<HCCLSymmetricBuffer> allocation;
+    torch::Tensor combine_urma_rows;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
+        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [lease = allocation, device, offsets = buffer_offsets](void*) {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
+    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
+        const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
+        DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
+        DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
+                       "EP{} Combine URMA requires one host ID per rank", num_ranks);
+        const c10::DeviceGuard guard(buffer.device());
+        allocation->init_urma(kNumAICores, rank_hosts);
+        if (!combine_urma_rows.defined()) {
+            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
+        }
+        return combine_urma_rows;
+    }
+
     layout::Workspace get_workspace(layout::Config config) {
+        DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
+                       "POD Union 4x4 mode must match the registered buffer layout");
         const layout::Workspace workspace{config, num_max_progress_blocks};
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
         num_max_progress_blocks = workspace.num_max_progress_blocks;
+        pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
 private:
     uint32_t num_max_progress_blocks = 0;
+    layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
 
 static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
@@ -88,10 +115,10 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts);
+                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
         const auto workspace = handle.get_workspace(config);
         const auto& buffer = handle.buffer;
@@ -161,6 +188,7 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
+    bool combine_urma, uint32_t pod_union_sync,
     const std::function<void()>& before_launch
 ) {
     // Config checks
@@ -170,14 +198,19 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+    DJ_HOST_ASSERT(pod_union_sync == 0 or low_latency.value_or(false),
+                   "POD Union 4x4 requires explicit low_latency=True (rank={})", rank_idx);
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts).config);
+                                                              hidden, intermediate_hidden, num_shared_experts, pod_union_sync).config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+    DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
+                   low_latency.value_or(false) and handle.combine_urma_rows.defined()),
+                   "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
     DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
@@ -242,6 +275,8 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
+        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
     });
 }
@@ -252,6 +287,8 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
+             py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
@@ -284,7 +321,7 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -294,7 +331,8 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(), py::arg("before_launch") = nullptr);
+          py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
+          py::arg("before_launch") = nullptr);
 }
 
 } // namespace deep_gemm::mega_moe
