@@ -411,4 +411,56 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
     asc_storealign_1st(out_sentinel_count, hits);
 }
 
+// Check packed contiguous trailing sentinel marks gathered via strided MTE2.
+// Each of num_routes routes occupies kRouteStrideU32s (256B-aligned) uint32_t elements in marks,
+// containing kNumMarksU32 contiguous mark words. Stores per-route hit counts in out_sentinel_counts[0..num_routes-1].
+template <uint32_t kNumMarksU32, uint32_t kRouteStrideU32s>
+__simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks, uint32_t num_routes,
+                                                       __ubuf__ uint32_t* out_sentinel_counts,
+                                                       uint32_t sentinel_u32) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kFullVecs = kNumMarksU32 / kElemsPerVec;
+    constexpr uint32_t kTailU32s = kNumMarksU32 % kElemsPerVec;
+    static_assert(kNumMarksU32 > 0 and kRouteStrideU32s % kElemsPerVec == 0);
+    static_assert((kFullVecs + (kTailU32s > 0)) * kElemsPerVec <= kRouteStrideU32s);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t ones;
+    asc_duplicate_scalar(ones, uint32_t{1});
+    vector_bool tail_mask;
+    if constexpr (kTailU32s > 0) {
+        vector_int32_t lanes;
+        asc_arange(lanes, 0);
+        asc_lt_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kTailU32s, mask_b32);
+    }
+    for (uint32_t r = 0; r < num_routes; ++ r) {
+        auto ptr = marks + r * kRouteStrideU32s;
+        vector_uint32_t hits;
+        asc_duplicate_scalar(hits, uint32_t{0});
+        if constexpr (kFullVecs > 0) {
+            #pragma unroll
+            for (uint32_t v = 0; v < kFullVecs; ++ v) {
+                vector_uint32_t val;
+                vector_bool eq;
+                asc_loadalign(val, ptr + v * kElemsPerVec);
+                asc_eq_scalar(eq, val, sentinel_u32, mask_b32);
+                asc_select(hits, ones, hits, eq);
+            }
+        }
+        if constexpr (kTailU32s > 0) {
+            vector_uint32_t val, tail_hits;
+            vector_bool eq;
+            asc_duplicate_scalar(tail_hits, uint32_t{0});
+            asc_loadalign(val, ptr + kFullVecs * kElemsPerVec);
+            asc_eq_scalar(eq, val, sentinel_u32, tail_mask);
+            asc_select(tail_hits, ones, tail_hits, eq);
+            asc_or(hits, hits, tail_hits, tail_mask);
+        }
+        if constexpr (kFullVecs > 0)
+            asc_reduce_sum(hits, hits, mask_b32);
+        else
+            asc_reduce_sum(hits, hits, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + r, hits);
+    }
+}
+
 } // namespace deep_gemm::mega_moe
