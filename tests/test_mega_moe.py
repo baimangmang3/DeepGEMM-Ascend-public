@@ -388,19 +388,25 @@ def test(local_rank, args):
 
     policies = {config: select_policy(config) for config in args.configs}
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
+    verify_urma = (args.routing == 'balanced' and (args.samples_dir is not None or args.timer_dir is not None)
+                   and any(policy.combine_urma for policy in policies.values()))
     bases = {}
+    ctp_rows = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
     for union_sync in (None, 'v5'):
         layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
         if not layout_configs:
             continue
+        needs_channels = any(policies[config].combine_urma for config in layout_configs)
+        if verify_urma and union_sync is None:
+            layout_configs = args.configs
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(layout_configs, key=buffer_key)
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
-        if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
+        if needs_channels:
+            ctp_rows[union_sync] = base.prepare_combine_urma(rank_hosts)
         bases[union_sync] = base
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -417,21 +423,56 @@ def test(local_rank, args):
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
-        def prepare(config):
+        def prepare(config, *, reference=False):
             num_tokens = config[3]
             policy = policies[config]
             case.buffer.destroy()
-            case.combine_urma = policy.combine_urma
+            case.combine_urma = policy.combine_urma and not reference
+            sync = None if reference else policy.union_sync
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=bases[policy.union_sync])
+                hidden, intermediate_hidden, num_shared_experts=shared, base=bases[sync])
             case.create_inputs(num_tokens)
+
+        def check_urma(config):
+            prepare(config, reference=True)
+            expected_counts = torch.zeros(num_experts // num_ranks, device=case.y.device, dtype=torch.int32)
+            sync_before_forward(group)
+            expected = case.run_fused(cumulative_local_expert_recv_stats=expected_counts,
+                                      low_latency=args.low_latency)
+            torch.npu.synchronize()
+
+            prepare(config)
+            rows = ctp_rows[policies[config].union_sync]
+            rows.fill_(-1)
+            case.y.fill_(float('nan'))
+            counts = torch.zeros_like(expected_counts)
+            sync_before_forward(group)
+            actual = case.run_fused(cumulative_local_expert_recv_stats=counts, low_latency=args.low_latency)
+            torch.npu.synchronize()
+            expected_rows = config[3] * num_topk * (num_ranks - args.num_processes) // num_ranks
+            valid = (torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+                     and torch.isfinite(actual).all().item()
+                     and torch.equal(expected_counts, counts) and counts.eq(config[3]).all().item()
+                     and rows.min().item() >= 0 and rows.sum().item() == expected_rows)
+            if not valid:
+                print(f'Rank {rank} BS={config[3]}: URMA mismatch against Base MTE or invalid CTP counts', flush=True)
+            failures = torch.tensor(int(not valid), device=actual.device, dtype=torch.int32)
+            dist.all_reduce(failures, group=group)
+            if failures.item():
+                raise RuntimeError(f'BS={config[3]} Combine validation failed on {failures.item()}/{num_ranks} ranks')
+            if local_rank == 0:
+                print(f'BS={config[3]} Combine={policies[config].backend}: PASS Base MTE vs URMA '
+                      f'({num_ranks}/{num_ranks} ranks, CTP={expected_rows} rows/rank)', flush=True)
 
         try:
             # Distribute cold compilation across local workers
             deep_gemm._C.set_dry_run(True)
             try:
                 for config in configs[local_rank::args.num_processes]:
+                    if verify_urma and policies[config].combine_urma:
+                        prepare(config, reference=True)
+                        case.run_fused(low_latency=args.low_latency)
                     prepare(config)
                     case.run_fused(low_latency=args.low_latency)
                     if timer is not None:
@@ -453,7 +494,10 @@ def test(local_rank, args):
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
-                prepare(case_config)
+                if verify_urma and policies[case_config].combine_urma:
+                    check_urma(case_config)
+                else:
+                    prepare(case_config)
                 if local_rank == 0:
                     print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
                 if not args.skip_correctness:

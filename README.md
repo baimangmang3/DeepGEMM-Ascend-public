@@ -196,6 +196,14 @@ EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关�
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
+在 180 宿主机使用预置的 `deepep_test` 做六档验证：
+
+```bash
+docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
+  bash /workspace/zzy/pr7-ep64-verify/DeepGEMM-Ascend-public/scripts/run_pr7_ep64.sh
+```
+
+六档均使用 LL 和 balanced 路由。URMA 四档在采样前逐 rank 对拍 Base MTE 的 BF16 输出和专家计数，并核对跨机 CTP 行数。默认收集 timer-off 性能分位数，追加 `--timer 1` 则收集对齐后的 trace。八个节点日志均通过选路与对拍核验后，写入 `pr7_verification.json`。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
