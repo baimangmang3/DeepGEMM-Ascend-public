@@ -227,7 +227,7 @@ docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
   bash /workspace/zzy/pr1-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr1_ep64_ab.sh
 ```
 
-两轮使用同一份 PR1 算子代码，固定 A8W4、MTE MXFP8 Combine、LL、balanced 和时钟对齐。A 使用分组量化，B 使用分段量化。每卡 BS256、1024 各采 30 轮 timer-off 整核耗时。验证快照选 MTE 以触发 PR1 的 AIV1 量化路径，普通入口沿用 PR7 的自动选路。
+两轮使用同一份 PR1 算子代码，固定 A8W4、MTE MXFP8 Combine、LL、balanced 和时钟对齐。A 使用分组量化，B 使用分段量化。每卡 BS32、64、128、256、512、1024 各采 30 轮 timer-off 整核耗时。验证快照选 MTE 以触发 PR1 的 AIV1 量化路径，普通入口沿用 PR7 的自动选路。
 
 各 rank 的 FP8 回写数据、E8M0 scale 和 BF16 最终输出通过逐位核对后，终端和 `pr1_ab_comparison.csv` 输出每档前后 P50/P95/P99 和耗时降幅。正值表示耗时下降。原始结果路径记录在 `grouped.path` 和 `staged.path`。
 

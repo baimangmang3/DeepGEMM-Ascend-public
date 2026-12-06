@@ -4,7 +4,7 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 revision=$(git -C "$repo" rev-parse HEAD)
-batch_sizes=(256 1024)
+batch_sizes=(32 64 128 256 512 1024)
 if [[ ! -x /opt/deepgemm-ep64/bin/python3 || ! -f /opt/deepgemm-ep64/etc/worker-env.sh ]]; then
     echo 'Run inside deepep_test with the installed EP64 deployment.' >&2
     exit 1
