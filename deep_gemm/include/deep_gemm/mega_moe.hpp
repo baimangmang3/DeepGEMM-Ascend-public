@@ -1901,6 +1901,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                      (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                               ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
         }
+        if constexpr (kConfig.combine_sentinel and kConfig.num_shared_experts == 0)
+            asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
     }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
@@ -2031,6 +2033,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             if constexpr (not kConfig.combine_sentinel)
                 asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
+        if constexpr (kConfig.combine_sentinel and kConfig.num_shared_experts == 0)
+            asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, timer);
         if constexpr (kLowLatency and not kConfig.combine_sentinel)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
@@ -2043,7 +2047,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                                                            );
     }
     // Handoff read retirement without waiting for the final output stores.
-    asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
+    if constexpr (not (kConfig.combine_sentinel and kConfig.num_shared_experts == 0))
+        asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 
     // Drain this AIV's output stores independently of AIC cleanup.
     timer.start(AIV_OUTPUT_SYNC);
