@@ -114,8 +114,8 @@ constexpr uint32_t kCleanupReadyID = 4;
 constexpr uint32_t kSentinelTileBytes = layout::BLOCK_N * kNumLocalityDomains * sizeof(bfloat16_t);
 constexpr uint32_t kSentinelResultBytes = static_cast<uint32_t>(sizeof(vector_uint32_t));
 constexpr uint64_t kSentinelBackoffMinCycles = 64u;
-constexpr uint64_t kSentinelBackoffInitCycles = 128u;
-constexpr uint64_t kSentinelBackoffMaxCycles = 1024u;
+constexpr uint64_t kSentinelBackoffInitCycles = 64u;
+constexpr uint64_t kSentinelBackoffMaxCycles = 256u;
 
 template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t sentinel_scratch_bytes() {
@@ -482,11 +482,13 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         constexpr uint32_t kSentinelTileU32s = kSentinelTileBytes / sizeof(uint32_t);
         ub_sentinel_tile = ub_ptr<bfloat16_t>(1, 1, kSentinelTileAddr).ptr();
         ub_check_results = ub_ptr<uint32_t>(1, 1, kSentinelResultAddr).ptr();
-        notify<PIPE_MTE3, PIPE_V>(kSentinelTileEmpty);
-        wait<PIPE_MTE3, PIPE_V>(kSentinelTileEmpty);
-        vf_fill_u32<kSentinelTileU32s>(reinterpret_cast<__ubuf__ uint32_t*>(ub_sentinel_tile), layout::kCombineSentinelU32);
-        notify<PIPE_V, PIPE_MTE3>(kSentinelTileReady);
-        wait<PIPE_V, PIPE_MTE3>(kSentinelTileReady);
+        if (reduce.num_remaining_tokens > 0) {
+            notify<PIPE_MTE3, PIPE_V>(kSentinelTileEmpty);
+            wait<PIPE_MTE3, PIPE_V>(kSentinelTileEmpty);
+            vf_fill_u32<kSentinelTileU32s>(reinterpret_cast<__ubuf__ uint32_t*>(ub_sentinel_tile), layout::kCombineSentinelU32);
+            notify<PIPE_V, PIPE_MTE3>(kSentinelTileReady);
+            wait<PIPE_V, PIPE_MTE3>(kSentinelTileReady);
+        }
     }
     if constexpr (kRMSNorm) {
         constexpr uint32_t kWeightBytes = kConfig.hidden * sizeof(rmsnorm_type);
@@ -1080,7 +1082,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
         ub_progress_delta.ptr()[i] = i == 0;
-    if constexpr (kLowLatency)
+    if constexpr (kLowLatency and not kConfig.combine_sentinel)
         ub_ready_sentinel.ptr()[0] = ~uint64_t{0};
     asc_sync_data_barrier(DSB_UB);
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
@@ -1883,8 +1885,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     timer.start(AIV_OUTPUT_SYNC);
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    if constexpr (kConfig.combine_sentinel)
-        asc_sync_data_barrier(DSB_DDR);
+    if constexpr (kConfig.combine_sentinel) {
+        if (num_reduce_tokens > 0)
+            asc_sync_data_barrier(DSB_DDR);
+    }
     timer.end(AIV_OUTPUT_SYNC);
     timer.end(KERNEL_TIMING_IDX);
     timer.flush();
