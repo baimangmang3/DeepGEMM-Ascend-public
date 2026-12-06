@@ -376,7 +376,8 @@ def test(local_rank, args):
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+            low_latency=args.low_latency, force_mte=(args.combine_policy == 'mte'
+                                                   or (args.combine_policy == 'auto-mte128' and tokens == 128)))
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -585,8 +586,9 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
+    default_combine = Path(__file__).with_name('ep64-combine-policy.default').read_text().strip()
+    parser.add_argument('--combine-policy', choices=('auto', 'auto-mte128', 'mte'), default=default_combine,
+                        help='select by BS, select by BS with MTE at BS128, or force MTE at every BS')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')

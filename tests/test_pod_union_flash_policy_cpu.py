@@ -77,13 +77,28 @@ class FlashCombinePolicyTests(unittest.TestCase):
             skip_baseline_timing=True, measure_timer=False,
             configs=[((5120, 2304), 384, 6, bs, 1, None, 10.0) for bs in (32, 64, 128, 256, 512, 1024)])
         scope['torch'].bf16 = object()
-        with redirect_stdout(StringIO()):
-            scope['test'](0, args)
-        self.assertEqual(roots, [(None, 256), ('v5', 1024)])
         hosts = tuple(rank // 8 for rank in range(64))
-        self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
-        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, True),
-                                    (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
+        auto = [(32, None, False), (64, None, False), (128, None, True),
+                (256, None, True), (512, 'v5', True), (1024, 'v5', True)]
+        modes = {
+            'auto': auto,
+            'auto-mte128': auto[:2] + [(128, None, False)] + auto[3:],
+            'mte': [(tokens, None, False) for tokens, _, _ in auto],
+        }
+        for mode, expected in modes.items():
+            with self.subTest(mode=mode):
+                for recorded in (roots, observed, prepared):
+                    recorded.clear()
+                args.combine_policy = mode
+                with redirect_stdout(StringIO()):
+                    scope['test'](0, args)
+                self.assertEqual(observed, expected)
+                if mode == 'mte':
+                    self.assertEqual(roots, [(None, 1024)])
+                    self.assertEqual(prepared, [])
+                else:
+                    self.assertEqual(roots, [(None, 256), ('v5', 1024)])
+                    self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
 
     def test_default_is_limited_to_the_supported_shape(self):
         flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,

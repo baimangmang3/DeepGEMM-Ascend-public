@@ -191,7 +191,7 @@ EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择
 | 128、256 | V0 URMA |
 | 512、1024 | V5 Lag |
 
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+其他档位和模型形状沿用 MTE。普通启动可传 `--combine-policy mte` 强制 MTE，或传 `--combine-policy auto-mte128` 只在 BS128 改用 MTE。
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
@@ -203,7 +203,9 @@ docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
   bash /workspace/zzy/pr7-ep64-verify/DeepGEMM-Ascend-public/scripts/run_pr7_ep64.sh
 ```
 
-六档均使用 LL 和 balanced 路由。URMA 四档在采样前逐 rank 对拍 Base MTE 的 BF16 输出和专家计数，并核对跨机 CTP 行数。默认收集 timer-off 性能分位数，追加 `--timer 1` 则收集对齐后的 trace。八个节点日志均通过选路与对拍核验后，写入 `pr7_verification.json`。
+默认依次运行三组 timer-off 对照：`auto` 按 BS 选路，`auto-mte128` 只在 BS128 改用 MTE，`mte` 全程强制 MTE。三组沿用相同六档 BS、LL、balanced 和时钟对齐配置。所有 URMA 用例在采样前逐 rank 对拍 Base MTE 的 BF16 输出和专家计数，并核对跨机 CTP 行数。
+
+八个节点通过选路核验后，控制台和 `pr7_ab_comparison.csv` 按 BS 输出实际 Combine、P50/P95/P99，以及相对强制 MTE 和默认选路的耗时降幅。正值表示缩短。每组的 `pr7_verification.json` 和原始数据位于对应的结果目录，路径记录在汇总目录的同名 `.path` 文件中。追加 `--timer 1` 则只对默认策略导出对齐后的 trace。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
