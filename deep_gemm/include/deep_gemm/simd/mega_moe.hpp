@@ -376,7 +376,7 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
                 vector_bfloat16_t value;
                 vector_float value0, value1;
                 asc_loadalign_postupdate(value, input_ptr, kHidden);
-                if constexpr (v == kStrideVecs - 1) {
+                if (v == kStrideVecs - 1) {
                     vector_bool eq;
                     asc_eq_scalar(eq, reinterpret_cast<vector_uint32_t&>(value), sentinel_u32, tail_mask);
                     asc_select(hits, ones, hits, eq);
