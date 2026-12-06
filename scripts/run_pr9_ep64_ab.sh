@@ -3,8 +3,8 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-candidate=$(git -C "$repo" rev-parse --verify 'c91b3b0319dbe2cde9b18f859d027b77974fcccd^{commit}')
-baseline=$(git -C "$repo" rev-parse --verify "$candidate^")
+candidate=$(git -C "$repo" rev-parse --verify '55e37499ffab29ee912ce8687af42f76336f27f7^{commit}')
+baseline=$(git -C "$repo" rev-parse --verify '25aacae86bba3b6d25b891f071eb57b9ee682b0c^{commit}')
 batch_sizes=(8 16 32 64 128 256 512 1024)
 if [[ ! -x /opt/deepgemm-ep64/bin/python3 || ! -f /opt/deepgemm-ep64/etc/worker-env.sh ]]; then
     echo 'Run inside deepep_test with the installed EP64 deployment.' >&2
@@ -39,10 +39,13 @@ output = Path(sys.argv[1])
 baseline, candidate = sys.argv[2:4]
 batch_sizes = list(map(int, sys.argv[4:]))
 metrics = ("p50", "p95", "p99")
+paths = {bs: {256: "v0", 512: "v5", 1024: "v5"}.get(bs, "mte") for bs in batch_sizes}
+before_wire = dict.fromkeys(batch_sizes, "bf16")
+after_wire = {bs: "mxfp8" if path == "mte" else "bf16" for bs, path in paths.items()}
 receipt = re.compile(r"PR9 check BS=(\d+) rank=(\d+) activation=(\w+) Combine=(\w+) wire=(\w+)")
 
 
-def audit(variant, revision, expected):
+def audit(variant, revision, expected_activation, expected_wire):
     logs = (output / f"{variant}.log").read_text(errors="replace")
     prefix = str(Path.cwd() / "megamoe_ep64_timer0_")
     runs = [Path(line) for line in logs.splitlines() if line.startswith(prefix)]
@@ -56,7 +59,7 @@ def audit(variant, revision, expected):
         raise SystemExit(f"{variant}: unexpected source commit")
     if (config["timer"], config["combine_policy"], config["low_latency"], config["routing"],
             config["num_tokens"], config["clock_align"], config["num_processes"], len(config["hosts"])) != (
-            0, "mte", 1, "balanced", batch_sizes, 1, 8, 8):
+            0, "auto", 1, "balanced", batch_sizes, 1, 8, 8):
         raise SystemExit(f"{variant}: unexpected EP64 benchmark settings")
 
     ranks = set()
@@ -64,6 +67,7 @@ def audit(variant, revision, expected):
         log = run / f"node{node:02d}.log"
         for bs, rank, activation, transport, wire in receipt.findall(log.read_text(errors="replace")):
             key = (int(bs), int(rank))
+            expected = (expected_activation, paths.get(key[0]), expected_wire.get(key[0]))
             if key in ranks or key[1] // 8 != node or (activation, transport, wire) != expected:
                 raise SystemExit(f"{variant}: unexpected format or rank receipt {key} in {log}")
             ranks.add(key)
@@ -85,8 +89,8 @@ def audit(variant, revision, expected):
     return settings, timings
 
 
-before_settings, before = audit("before", baseline, ("a8w4", "mte", "bf16"))
-after_settings, after = audit("after", candidate, ("a4w4", "mte", "mxfp8"))
+before_settings, before = audit("before", baseline, "a8w4", before_wire)
+after_settings, after = audit("after", candidate, "a4w4", after_wire)
 if before_settings != after_settings:
     raise SystemExit("PR9 A/B used different EP64 settings")
 
@@ -95,16 +99,17 @@ with table.open("x", newline="") as stream:
     writer = csv.writer(stream)
     columns = [f"{metric}_{suffix}" for metric in metrics
                for suffix in ("before_us", "after_us", "gain_pct")]
-    writer.writerow(["tokens_per_rank", "ranks", "iterations", *columns])
-    print("Before: A8W4 + BF16 Combine (MTE) | After: A4W4 + MXFP8 Combine (MTE)")
-    print("BS/rank       P50 before -> after (%)        P95 before -> after (%)        P99 before -> after (%)")
+    writer.writerow(["tokens_per_rank", "combine", "before_wire", "after_wire", "ranks", "iterations", *columns])
+    print("Before: A8W4 | After: A4W4 | Both use PR7 automatic Combine selection")
+    print("BS/rank  Combine    Wire before -> after    P50 before -> after (%)        "
+          "P95 before -> after (%)        P99 before -> after (%)")
     for bs in batch_sizes:
         row, cells = [], []
         for old, new in zip(before[bs], after[bs]):
             gain = 100 * (1 - new / old)
             row.extend([f"{old:.6f}", f"{new:.6f}", f"{gain:.3f}"])
             cells.append(f"{old:8.3f} -> {new:8.3f} ({gain:+6.2f}%)")
-        writer.writerow([bs, 64, 30, *row])
-        print(f"{bs:7d}     " + "   ".join(cells))
+        writer.writerow([bs, paths[bs], before_wire[bs], after_wire[bs], 64, 30, *row])
+        print(f"{bs:7d}  {paths[bs]:7s}  {before_wire[bs]:>7s} -> {after_wire[bs]:7s}  " + "   ".join(cells))
 print(f"Latency gain (positive = faster, durations in us): {table}")
 PY

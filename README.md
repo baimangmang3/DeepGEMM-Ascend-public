@@ -227,9 +227,9 @@ docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
   bash /workspace/zzy/pr9-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr9_ep64_ab.sh
 ```
 
-A 为 A8W4 + BF16 Combine，B 为 PR9 的 A4W4 + MXFP8 Combine。两组固定 MTE 传输、LL、balanced、时钟对齐和相同 Flash 模型，按每卡 BS8、16、32、64、128、256、512、1024 各采 30 轮 timer-off 整核耗时。采样前的检查覆盖各 rank 的输出有限性、专家计数和测试配置。A4 量化准备在测量前完成。
+A 为 A8W4，B 为 PR9 的 A4W4。两组沿用 PR7 自动选路、LL、balanced、时钟对齐和相同 Flash 模型。每卡 BS8、16、32、64、128 使用 MTE，B 组使用 MXFP8 回写。BS256 使用 V0 URMA，BS512、1024 使用 V5 URMA，这三档两组均为 BF16 回写。每档采 30 轮 timer-off 整核耗时，采样前检查各 rank 的输出有限性、专家计数和测试配置。A4 量化准备在测量前完成。
 
-终端和 `pr9_ab_comparison.csv` 输出各 BS 的前后 P50/P95/P99 及耗时降幅，正值表示耗时下降。原始结果路径保存在汇总目录的 `before.path` 和 `after.path`。
+终端和 `pr9_ab_comparison.csv` 输出各 BS 的 Combine 路径、回写格式、前后 P50/P95/P99 及耗时降幅。正值表示耗时下降。原始结果路径保存在汇总目录的 `before.path` 和 `after.path`。
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
