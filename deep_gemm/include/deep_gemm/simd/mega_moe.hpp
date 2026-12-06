@@ -265,11 +265,12 @@ __simd_vf__ inline void vf_fill_u32(__ubuf__ uint32_t* dst, uint32_t value) {
         asc_storealign(dst + i, v, mask_b32);
 }
 
-// Check whether any trailing kMarkU32s sentinel mark in each kStrideU32s block of a 256B-aligned row matches sentinel_u32.
-// Stores 0 into *out_sentinel_count iff all marks are non-sentinel.
+// Check whether any trailing kMarkU32s sentinel mark in each kStrideU32s block across num_rows contiguous
+// 256B-aligned rows matches sentinel_u32. Stores 0 into *out_sentinel_count iff all marks are non-sentinel.
 template <uint32_t kRowU32s, uint32_t kStrideU32s, uint32_t kMarkU32s>
-__simd_vf__ inline void vf_check_sentinel_row(__ubuf__ uint32_t* row, __ubuf__ uint32_t* out_sentinel_count,
-                                              uint32_t sentinel_u32) {
+__simd_vf__ inline void vf_check_sentinel_rows(__ubuf__ uint32_t* rows, uint32_t num_rows,
+                                               __ubuf__ uint32_t* out_sentinel_count,
+                                               uint32_t sentinel_u32) {
     constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
     constexpr uint32_t kNumBlocks = kRowU32s / kStrideU32s;
     constexpr uint32_t kMarkVecOffsetU32s = kStrideU32s - kElemsPerVec;
@@ -284,12 +285,13 @@ __simd_vf__ inline void vf_check_sentinel_row(__ubuf__ uint32_t* row, __ubuf__ u
     asc_duplicate_scalar(ones, uint32_t{1});
     asc_duplicate_scalar(hits0, uint32_t{0});
     asc_duplicate_scalar(hits1, uint32_t{0});
-    auto ptr = row + kMarkVecOffsetU32s;
+    auto ptr = rows + kMarkVecOffsetU32s;
+    const uint32_t total_blocks = num_rows * kNumBlocks;
     if constexpr (kNumBlocks % 4 == 0) {
         vector_uint32_t hits2, hits3;
         asc_duplicate_scalar(hits2, uint32_t{0});
         asc_duplicate_scalar(hits3, uint32_t{0});
-        for (uint32_t b = 0; b < kNumBlocks; b += 4) {
+        for (uint32_t b = 0; b < total_blocks; b += 4) {
             vector_uint32_t v0, v1, v2, v3;
             vector_bool eq0, eq1, eq2, eq3;
             asc_loadalign_postupdate(v0, ptr, kStrideU32s);
@@ -309,7 +311,7 @@ __simd_vf__ inline void vf_check_sentinel_row(__ubuf__ uint32_t* row, __ubuf__ u
         asc_or(hits2, hits2, hits3, tail_mask);
         asc_or(hits0, hits0, hits2, tail_mask);
     } else {
-        for (uint32_t b = 0; b < kNumBlocks; b += 2) {
+        for (uint32_t b = 0; b < total_blocks; b += 2) {
             vector_uint32_t v0, v1;
             vector_bool eq0, eq1;
             asc_loadalign_postupdate(v0, ptr, kStrideU32s);
