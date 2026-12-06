@@ -370,6 +370,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    check_ab = (num_ranks == 64 and args.low_latency is True and args.routing == 'balanced'
+                and args.combine_policy == 'mte' and args.samples_dir is not None)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -461,6 +463,18 @@ def test(local_rank, args):
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                if check_ab:
+                    packed = case.buffer.x.dtype == torch.uint8
+                    activation = 'a4w4' if packed else 'a8w4'
+                    wire = os.environ['DG_MEGA_MOE_LL_COMBINE'] if packed else 'bf16'
+                    case.y.fill_(float('nan'))
+                    counts = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
+                    sync_before_forward(group)
+                    result = case.run_fused(cumulative_local_expert_recv_stats=counts, low_latency=args.low_latency)
+                    if not (torch.isfinite(result).all().item() and counts.eq(num_tokens).all().item()):
+                        raise RuntimeError(f'Rank {rank} BS={num_tokens}: nonfinite output or incorrect expert counts')
+                    print(f'\nPR9 check BS={num_tokens} rank={rank} activation={activation} '
+                          f'Combine={policies[case_config].backend} wire={wire}', flush=True)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
@@ -541,7 +555,8 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+    default_combine = Path(__file__).with_name('ep64-combine-policy.default').read_text().strip()
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default=default_combine,
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -563,6 +578,10 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    # Both snapshots use the same environment; these switches select PR9's standard MXFP8 path.
+    os.environ.update(DG_MEGA_MOE_LL_COMBINE='mxfp8', DG_LL_FP8_COMBINE='0',
+                      DG_LL_COMBINE_OPTIMIZED_SEND='1', DG_LL_COMBINE_GROUPED_QUANT='1',
+                      DG_LL_COMBINE_BATCH_SEND='0')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:
