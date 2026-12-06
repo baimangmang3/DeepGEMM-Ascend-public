@@ -115,10 +115,9 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', str(args.low_latency),
                     '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
-            if args.combine_policy != 'auto':
-                test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
-                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                test += ['--combine-policy', args.combine_policy,
+                         '--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -283,13 +282,15 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+    defaults = Path(__file__).resolve().parents[1] / 'tests'
+    quant_mode = (defaults / 'ep64-pr1-quant.default').read_text().strip()
+    default_combine = 'auto' if quant_mode == 'off' else 'mte'
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default=default_combine,
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
-    clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
-    default_clock = int(clock_file.read_text().strip())
+    default_clock = int((defaults / 'ep64-clock-align.default').read_text().strip())
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help=f'融合算子前对齐设备时钟，覆盖性能采样和 timer trace，默认 {default_clock}')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
@@ -306,6 +307,8 @@ def main():
     args = parser.parse_args()
     if restricted:
         # 受限 SSH 的 worker 从打包快照读取时钟默认值。
+        if args.combine_policy != default_combine:
+            parser.error(f'This restricted EP64 snapshot uses Combine policy {default_combine}.')
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')

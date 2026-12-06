@@ -1,5 +1,6 @@
 import argparse
 from functools import partial
+import hashlib
 import importlib.util
 import json
 import os
@@ -368,6 +369,33 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
 
+def record_pr1_quant_output(case, rank, mode):
+    buf = case.buffer
+    tokens, hidden = case.y.shape
+    capacity, topk = buf.num_max_tokens_per_rank, buf.num_topk
+    row_bytes = 2 * hidden
+    # In the H5120/shared1 layout, the shared Linear2 activation follows the combine rows.
+    end = buf.shared_l2_acts.data_ptr() - buf.buffer.data_ptr()
+    start = end - (topk + 1) * capacity * row_bytes
+    if (hidden != 5120 or buf.num_shared_experts != 1 or buf.group.size() != 64
+            or not 0 <= start < end <= buf.buffer.numel() or start % 512):
+        raise RuntimeError('PR1 validation requires the EP64 Flash combine layout')
+    rows = buf.buffer.narrow(0, start, topk * capacity * row_bytes).view(torch.uint8)
+    rows = rows.reshape(topk, capacity, row_bytes)
+    rows.fill_(0x55 if mode == 'grouped' else 0xaa)
+    case.y.fill_(float('nan'))
+    counts = torch.zeros(buf.num_experts // buf.group.size(), dtype=torch.int32, device=case.y.device)
+    sync_before_forward(buf.group)
+    result = case.run_fused(cumulative_local_expert_recv_stats=counts, low_latency=True)
+    if not (torch.isfinite(result).all().item() and counts.eq(tokens).all().item()):
+        raise RuntimeError(f'Rank {rank} BS={tokens}: nonfinite output or incorrect expert counts')
+    wire = rows.cpu()[:, :tokens, :hidden + hidden // 32]
+    data = hashlib.sha256(wire[..., :hidden].numpy().tobytes()).hexdigest()
+    scales = hashlib.sha256(wire[..., hidden:].numpy().tobytes()).hexdigest()
+    output = hashlib.sha256(result.view(torch.int16).cpu().numpy().tobytes()).hexdigest()
+    print(f'\nPR1 check BS={tokens} rank={rank} quant={mode} data={data} scales={scales} output={output}', flush=True)
+
+
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
@@ -461,6 +489,8 @@ def test(local_rank, args):
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                if args.samples_dir is not None and args.pr1_quant != 'off':
+                    record_pr1_quant_output(case, rank, args.pr1_quant)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
@@ -541,7 +571,9 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+    quant_mode = Path(__file__).with_name('ep64-pr1-quant.default').read_text().strip()
+    default_combine = 'auto' if quant_mode == 'off' else 'mte'
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default=default_combine,
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -563,6 +595,14 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    args.pr1_quant = quant_mode
+    if quant_mode != 'off':
+        if (quant_mode not in ('grouped', 'staged') or args.combine_policy != 'mte'
+                or args.low_latency != '1' or args.routing != 'balanced' or args.samples_dir is None):
+            parser.error('PR1 comparison requires timer-off EP64 samples with MTE, LL and balanced routing')
+        os.environ.update(DG_MEGA_MOE_LL_COMBINE='mxfp8', DG_LL_FP8_COMBINE='1',
+                          DG_LL_COMBINE_OPTIMIZED_SEND='1', DG_LL_COMBINE_GROUPED_QUANT='1',
+                          DG_LL_COMBINE_STAGED_QUANT='1' if quant_mode == 'staged' else '0')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:

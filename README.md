@@ -218,6 +218,19 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### PR1：EP64 MXFP8 分组与分段量化对照
+
+从 180 宿主机启动已部署的 `deepep_test`：
+
+```bash
+docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
+  bash /workspace/zzy/pr1-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr1_ep64_ab.sh
+```
+
+两轮使用同一份 PR1 算子代码，固定 A8W4、MTE MXFP8 Combine、LL、balanced 和时钟对齐。A 使用分组量化，B 使用分段量化。每卡 BS256、1024 各采 30 轮 timer-off 整核耗时。验证快照选 MTE 以触发 PR1 的 AIV1 量化路径，普通入口沿用 PR7 的自动选路。
+
+各 rank 的 FP8 回写数据、E8M0 scale 和 BF16 最终输出通过逐位核对后，终端和 `pr1_ab_comparison.csv` 输出每档前后 P50/P95/P99 和耗时降幅。正值表示耗时下降。原始结果路径记录在 `grouped.path` 和 `staged.path`。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
