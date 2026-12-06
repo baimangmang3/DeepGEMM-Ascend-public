@@ -178,7 +178,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                               __gm__ rmsnorm_type* rms_weight = nullptr, uint32_t num_steps = ~0u,
                                               slot_t* slots = nullptr, __ubuf__ bfloat16_t* ub_sentinel_tile = nullptr,
                                               __ubuf__ uint32_t* ub_check_results = nullptr,
-                                              bool* sentinel_streaming = nullptr) {
+                                              uint8_t* sentinel_mode = nullptr) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t kNumInputs = kConfig.num_topk + kHasSharedExperts;
@@ -270,7 +270,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             static_assert(kConfig.num_topk + 1 <= kSentinelResultBytes / sizeof(uint32_t));
             const auto combine_input_u64 = reinterpret_cast<__gm__ uint64_t*>(combine_input);
             const auto ub_sentinel_u8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_sentinel_tile);
-            bool& streaming = *sentinel_streaming;
+            // 0 = probe, 1 = streaming (non-destructive check), 2 = steady fused reduce+check
+            uint8_t& mode = *sentinel_mode;
 
             for (bool active = true; active and state.num_remaining_tokens > 0;) {
                 active = false;
@@ -283,9 +284,23 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     if (slot.tok == ~0u and state.token_idx < num_tokens) {
                         wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                         uint32_t valid = uint32_t{kHasSharedExperts} << kConfig.num_topk;
-                        for (uint32_t i = 0; i < kConfig.num_topk; ++ i)
-                            if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
-                                valid |= 1u << i;
+                        if constexpr (kConfig.num_topk % 2 == 0) {
+                            const auto meta_u64 = kWorkspace.token_dst_metadata.template get_ptr<uint64_t>(buffer, state.token_idx * kConfig.num_topk);
+                            #pragma unroll
+                            for (uint32_t i = 0; i < kConfig.num_topk; i += 2) {
+                                const uint64_t pair = asc_load_dev(meta_u64 + i / 2);
+                                const uint32_t m0 = static_cast<uint32_t>(pair);
+                                const uint32_t m1 = static_cast<uint32_t>(pair >> 32);
+                                slot.meta[i] = m0;
+                                slot.meta[i + 1] = m1;
+                                if (m0 != ~uint32_t{0}) valid |= 1u << i;
+                                if (m1 != ~uint32_t{0}) valid |= 1u << (i + 1);
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < kConfig.num_topk; ++ i)
+                                if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
+                                    valid |= 1u << i;
+                        }
                         slot.tok = state.token_idx, slot.valid = valid, slot.pending = valid, slot.loaded = 0;
                         state.token_idx += kNumAIVs;
                     }
@@ -302,7 +317,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     }
                     uint32_t routed_pending = slot.pending & kRoutedMask;
                     uint32_t loaded_mask = 0;
-                    if (streaming and routed_pending == kRoutedMask) {
+                    if (mode != 0 and routed_pending == kRoutedMask) {
                         copy_gm_to_ub(ub_reduce_inputs[s].ptr(),
                                       combine_input + kConfig.get_combine_m_idx(0, slot.tok) * kConfig.hidden,
                                       kConfig.num_topk, kConfig.hidden,
@@ -314,10 +329,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                             const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(routed_pending)));
                             routed_pending &= routed_pending - 1u;
                             const uint64_t row_idx = kConfig.get_combine_m_idx(i, slot.tok);
-                            if (not streaming) {
+                            if (mode == 0) {
                                 const auto row_u64 = combine_input_u64 + row_idx * kRowU64s;
-                                if (asc_load_dev(row_u64 + kFirstMarkU64Offset) == layout::kCombineSentinelU64 or
-                                    asc_load_dev(row_u64 + kRowU64s - 1) == layout::kCombineSentinelU64) {
+                                if (asc_load_dev(row_u64 + kRowU64s - 1) == layout::kCombineSentinelU64 or
+                                    asc_load_dev(row_u64 + kFirstMarkU64Offset) == layout::kCombineSentinelU64) {
                                     state.blocking_rank_idx = slot.meta[i] >> 24;
                                     continue;
                                 }
@@ -354,8 +369,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         wait<PIPE_MTE2, PIPE_V>(kReduceFull, check_s);
                         const uint32_t routed_valid = slot.valid & kRoutedMask;
                         const auto res_ptr = reinterpret_cast<__ubuf__ volatile uint32_t*>(ub_check_results);
-                        if (slot.loaded == routed_valid and (slot.pending & ~routed_valid) == 0) {
-                            // Fast path: fuse sentinel verification into combine reduce (1 VF, 0 extra UB loads, 0 V->S->V bubble)
+                        if (mode == 2 and slot.loaded == routed_valid and (slot.pending & ~routed_valid) == 0) {
+                            // Steady-state fast path: fuse sentinel verification into combine reduce
                             TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                             const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
                             const auto ub_inputs = ub_reduce_inputs[check_s].ptr();
@@ -379,7 +394,6 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                 slot.pending = 0;
                                 slot.tok = ~0u, -- state.num_remaining_tokens;
                                 reset_mask = routed_valid;
-                                streaming = true;
                                 fused_emitted = true;
                             } else {
                                 // Rare partial-arrival miss: preserve intact UB rows and retire any already-arrived rows
@@ -406,7 +420,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                         }
                                     }
                                 }
-                                streaming = false;
+                                mode = 0;
                             }
                         } else if (slot.loaded == routed_valid) {
                             const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
@@ -419,7 +433,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                             if (res_ptr[num_routed] == 0) {
                                 slot.pending &= ~routed_valid;
                                 reset_mask = routed_valid;
-                                streaming = true;
+                                mode = 2;
                             } else {
                                 uint32_t mask = routed_valid;
                                 for (uint32_t r = 0; r < num_routed; ++ r) {
@@ -432,7 +446,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                         state.blocking_rank_idx = slot.meta[i] >> 24;
                                     }
                                 }
-                                streaming = false;
+                                mode = 0;
                             }
                         } else {
                             uint8_t cand_input[kConfig.num_topk];
@@ -458,8 +472,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                     state.blocking_rank_idx = slot.meta[i] >> 24;
                                 }
                             }
-                            if ((slot.pending & kRoutedMask) == 0)
-                                streaming = true;
+                            if ((slot.pending & kRoutedMask) == 0 and mode == 0)
+                                mode = 1;
                         }
                     }
                     if (not fused_emitted and slot.pending == 0) {
@@ -651,8 +665,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     static_assert(not kConfig.combine_sentinel or kPreloadStages > 0, "Combine sentinel polling requires full-row UB preload");
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, loaded = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     uint64_t sentinel_backoff = kSentinelBackoffInitCycles;
-    // AIV1 enters combine_reduce after finishing its own pushes, so start directly in streaming mode
-    bool sentinel_streaming = (aiv_idx & 1u) != 0;
+    // AIV1 enters combine_reduce after finishing its own pushes, so start in non-destructive streaming mode
+    uint8_t sentinel_mode = static_cast<uint8_t>(aiv_idx & 1u);
     // 这段包含轮询、预取和归约发射，不是纯等待。
     timer.start(AIV_FINAL_REDUCE_POLL);
     comm::wait_until([&]() __aicore__ {
@@ -666,7 +680,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         }
         const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, true, kPreloadStages>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, ~0u, slots,
-            ub_sentinel_tile, ub_check_results, &sentinel_streaming);
+            ub_sentinel_tile, ub_check_results, &sentinel_mode);
         if (poll_epilogue() and reduce_done)
             return true;
         if constexpr (kConfig.combine_sentinel) {
