@@ -112,8 +112,11 @@ def launch(args, output, code):
             test = [args.python, 'tests/test_mega_moe.py', '--num-processes', str(args.num_processes),
                     '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
-                    '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
+                    '--routing', args.routing, '--low-latency', str(args.low_latency),
+                    '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
+            if args.combine_policy != 'auto':
+                test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -210,14 +213,13 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] != 3:
-                    raise RuntimeError(f'Expected native timer protocol 3: {directory}, rank {rank}')
+                if metadata['timer_protocol'] != 4:
+                    raise RuntimeError(f'Expected native timer protocol 4: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
                 summary.append(dict(tokens_per_rank=bs, rank=rank,
-                                    kernel_us=max(e['dur'] for e in trace['traceEvents']
-                                                  if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
+                                    kernel_us=metadata['kernel_span_us'],
                                     clock_alignment=alignment))
             if args.measure_timer or not args.timer:
                 path = directory / f'rank{rank:04d}_msprof.csv'
@@ -281,11 +283,15 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+                        help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
-    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
-                        help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
+    clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
+    default_clock = int(clock_file.read_text().strip())
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
+                        help=f'融合算子前对齐设备时钟，覆盖性能采样和 timer trace，默认 {default_clock}')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
@@ -297,14 +303,9 @@ def main():
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
-    if restricted:
-        # The installed workers accept only the original benchmark CLI. Select the
-        # clock experiment by its tracked test revision on every rank, including rank 0.
-        clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
-        default_clock = int(clock_file.read_text().strip())
-        parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
     if restricted:
+        # 受限 SSH 的 worker 从打包快照读取时钟默认值。
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')

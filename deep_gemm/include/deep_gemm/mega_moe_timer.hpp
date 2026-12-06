@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// Protocol v3: November DS pipeline; v2 event layouts are incompatible.
-constexpr int TIMER_PROTOCOL_VERSION = 3;
+// v4: explicit polling envelopes and a bounded sidecar for early Dispatch/GMM1 tile IDs.
+constexpr int TIMER_PROTOCOL_VERSION = 4;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -10,6 +10,7 @@ enum FixedTiming {
     AIC_END_SYNC,
     AIV_FINAL_CROSS_RANK_WAIT,
     AIV_OUTPUT_SYNC,
+    AIV_FINAL_REDUCE_POLL,
     FIXED_TIMING_COUNT
 };
 enum DynamicTimingType {
@@ -30,6 +31,7 @@ enum DynamicTimingType {
     AIV_SHARED_GMM2_WAIT,
     AIV_COMBINE_ISSUE,
     AIV_REDUCE_ISSUE,
+    AIV1_SCHED_POLL,
     DYNAMIC_TYPE_COUNT_ENUM
 };
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
@@ -40,7 +42,11 @@ constexpr int COUNTERS_PER_CORE =
     ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
 constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
 constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
-constexpr int TOTAL_BUFFER_SIZE = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
+constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
+constexpr int MAX_TAGGED_ITER = 256;
+constexpr int TAG_FAMILY_COUNT = 4;
+constexpr int TAGS_PER_CORE = TAG_FAMILY_COUNT * MAX_TAGGED_ITER;
+constexpr int TOTAL_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
 static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
 }
