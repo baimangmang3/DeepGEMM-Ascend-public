@@ -32,7 +32,7 @@ struct ExpertCursor {
     __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+        if constexpr (kConfig.pod_union_lag) {
             if (expert_visit == ~uint32_t{0})
                 phase_major = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
         }
@@ -118,7 +118,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
-    const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
+    const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, kConfig.block_m) : 0;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;

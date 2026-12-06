@@ -188,7 +188,7 @@ EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择
 | 每卡 BS | Combine |
 | --- | --- |
 | 32、64、128 | Base MTE |
-| 256 | V0 URMA |
+| 256 | balanced、capacity 256、BF16 且 RMSNorm 关闭时使用 V5 M128，其余用 V0 URMA |
 | 512、1024 | V5 Lag |
 
 其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。

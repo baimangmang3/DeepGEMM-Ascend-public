@@ -371,32 +371,37 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
+    def buffer_capacity(config):
+        tokens, capacity = config[3], config[5]
+        return max(tokens, 1) if capacity is None else capacity
+
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
+        routing = args.routing if not args.rms_norm and args.out_dtype == 'bfloat16' else None
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+            routing=routing, capacity=buffer_capacity(config))
 
     def buffer_key(config):
-        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
-        capacity = max(tokens, 1) if capacity is None else capacity
+        (hidden, intermediate), experts, topk, _, shared, _, _ = config
+        capacity = buffer_capacity(config)
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            policies[config].union_sync_mode)[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
-    # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
-    for union_sync in (None, 'v5'):
+    # 同布局复用 GM。URMA 在分片 JIT 前由全 rank 一起建链。
+    for union_sync in dict.fromkeys(policy.union_sync for policy in policies.values()):
         layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
-        if not layout_configs:
-            continue
-        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(layout_configs, key=buffer_key)
+        base_config = max(layout_configs, key=buffer_key)
+        (hidden, intermediate), experts, topk, _, shared, _, _ = base_config
         base = deep_gemm.SymmBuffer(
-            group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
+            group, experts, buffer_capacity(base_config), topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
         if any(policies[config].combine_urma for config in layout_configs):
@@ -407,12 +412,11 @@ def test(local_rank, args):
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
-        (hidden, intermediate_hidden), num_experts, num_topk, shared, capacity, clamp = model
+        (hidden, intermediate_hidden), num_experts, num_topk, shared, _, clamp = model
         configs = list(configs)
-        num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
-        initial_config = max(configs, key=buffer_key)
-        # Reuse weights and the reference communicator; rebuild fused views for each token count
-        case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
+        initial_config = max(configs, key=buffer_capacity)
+        # 参考 communicator 需要覆盖这组最大 BS，起始视图同时使用该 case 的布局。
+        case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, buffer_capacity(initial_config), shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
@@ -423,7 +427,7 @@ def test(local_rank, args):
             case.buffer.destroy()
             case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
-                group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
+                group, num_experts, buffer_capacity(config), num_topk,
                 hidden, intermediate_hidden, num_shared_experts=shared, base=bases[policy.union_sync])
             case.create_inputs(num_tokens)
 

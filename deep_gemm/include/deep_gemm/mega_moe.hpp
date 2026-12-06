@@ -19,20 +19,19 @@
 
 namespace deep_gemm::mega_moe {
 
-using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
 
 // Fixed L1 blocks; choose the MAD shape from each task's actual rows.
 constexpr uint32_t kNumL0Stages = 2;
-constexpr uint32_t BLOCK_K = L0ASizeBytes / BLOCK_M;
+constexpr uint32_t BLOCK_K = L0ASizeBytes / layout::BLOCK_M;
 
 template <uint32_t kMadM>
 struct MMAConfig {
     static constexpr uint32_t MAD_M = kMadM;
     static constexpr uint32_t MAD_K = L0ASizeBytes / kNumL0Stages / MAD_M;
     static constexpr uint32_t MAD_N = (L0BSizeBytes / kNumL0Stages / MAD_K) < 128u ? (L0BSizeBytes / kNumL0Stages / MAD_K) : 128u;
-    static_assert(MAD_M == 128 or MAD_M == BLOCK_M);
+    static_assert(MAD_M == 128 or MAD_M == layout::BLOCK_M);
     static_assert(BLOCK_K % MAD_K == 0 and BLOCK_N % MAD_N == 0);
     static_assert(MAD_M * BLOCK_N * sizeof(float) <= L0CSizeBytes);
 };
@@ -73,9 +72,8 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
 
-// AIV1: two 128-row epilogue buffers per Linear1 M-block
+// AIV1: two epilogue buffers per Linear1 M-block
 constexpr uint32_t kNumEpilogueStages = 2;
-constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kTopkFull{1};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kTopkEmpty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kQuantFull{0};
@@ -228,7 +226,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     // Check shared Linear2 completion before reducing tokens
     if (kHasSharedExperts and state.num_remaining_tokens > 0 and not state.shared_output_ready)
         state.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0,
-            min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
+            min(ceil_div(num_tokens, kConfig.block_m) * kConfig.get_num_linear2_n_blocks(), kNumAICores));
 
     if constexpr (kPreloadStages > 0) {
         static_assert(kNumInputs < 32, "Preload bitmask requires fewer than 32 inputs");
@@ -516,10 +514,13 @@ template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PipelineTimer<kTimer>& timer) {
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t BLOCK_M = kConfig.block_m;
+    constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
-    constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
+    // AIV0 的 L1B 起始地址和 K 粒度沿用 M256，M128 仅改变 A 与 SF 的 M 维。
+    constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (layout::BLOCK_M + BLOCK_N) * sizeof(int16_t));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // FIX destination in AIV1 UB, matching aiv1_epilogue_comm
@@ -818,6 +819,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
                                           ) {
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t BLOCK_M = kConfig.block_m;
+    constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
@@ -1172,7 +1175,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             if constexpr (kConfig.pod_union_phases)
                 phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
-            if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+            if constexpr (kConfig.pod_union_lag) {
                 lag_enabled = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
                 if (lag_enabled)
                     lag_split = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, 0)) & layout::kCountValueMask;
@@ -1508,7 +1511,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 phase0_released = true;
             }
         }
-        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+        if constexpr (kConfig.pod_union_lag) {
             if (lag_enabled)
                 advance_lag_phase();
         }
@@ -1604,7 +1607,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
-    static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
+    static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= static_cast<uint32_t>(layout::PodUnionSync::kV5M128)));
+    static_assert(not kConfig.pod_union_m128 or (DEEP_GEMM_COMBINE_URMA and kNumMaxTokensPerRank == 256));
     static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_fixed_m) or (kLowLatency and layout::supports_pod_union(kNumRanks)));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
