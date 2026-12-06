@@ -218,6 +218,19 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### PR10：EP64 双 warp 前缀与两块首波对照
+
+在 180 宿主机上从已部署的 `deepep_test` 启动：
+
+```bash
+docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
+  bash /workspace/zzy/pr10-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr10_ep64_ab.sh
+```
+
+两轮固定同一套 Flash、LL、balanced、PR7 自动 Combine 选路和时钟对齐，每卡 BS8、16、32、64、128、256、512、1024。对照版启用双 warp 前缀和两块 Dispatch 首波。V5 继续使用原有的组内前缀和分段放行条件。
+
+每档先记录全部 64 个 rank 的 BF16 输出摘要和专家计数检查结果，再采集 30 轮 timer-off 性能。输出逐位一致后，终端和 `pr10_ab_comparison.csv` 会输出实际 Combine 路径、前后 P50/P95/P99 及耗时降幅。原始结果路径记录在 `before.path` 和 `after.path`。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
