@@ -266,10 +266,11 @@ __simd_vf__ inline void vf_fill_u32(__ubuf__ uint32_t* dst, uint32_t value) {
 }
 
 // Check whether any trailing kMarkU32s sentinel mark in each kStrideU32s block across num_rows contiguous
-// 256B-aligned rows matches sentinel_u32. Stores 0 into *out_sentinel_count iff all marks are non-sentinel.
-template <uint32_t kRowU32s, uint32_t kStrideU32s, uint32_t kMarkU32s>
+// 256B-aligned rows matches sentinel_u32. Stores per-row counts in out_sentinel_counts[0..num_rows-1],
+// and when kWriteSummary is true, stores the combined summary count in out_sentinel_counts[num_rows].
+template <uint32_t kRowU32s, uint32_t kStrideU32s, uint32_t kMarkU32s, bool kWriteSummary = false>
 __simd_vf__ inline void vf_check_sentinel_rows(__ubuf__ uint32_t* rows, uint32_t num_rows,
-                                               __ubuf__ uint32_t* out_sentinel_count,
+                                               __ubuf__ uint32_t* out_sentinel_counts,
                                                uint32_t sentinel_u32) {
     constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
     constexpr uint32_t kNumBlocks = kRowU32s / kStrideU32s;
@@ -281,50 +282,62 @@ __simd_vf__ inline void vf_check_sentinel_rows(__ubuf__ uint32_t* rows, uint32_t
     vector_bool tail_mask;
     asc_arange(lanes, 0);
     asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerVec - kMarkU32s, mask_b32);
-    vector_uint32_t ones, hits0, hits1;
+    vector_uint32_t ones, total_hits;
     asc_duplicate_scalar(ones, uint32_t{1});
-    asc_duplicate_scalar(hits0, uint32_t{0});
-    asc_duplicate_scalar(hits1, uint32_t{0});
+    if constexpr (kWriteSummary)
+        asc_duplicate_scalar(total_hits, uint32_t{0});
     auto ptr = rows + kMarkVecOffsetU32s;
-    const uint32_t total_blocks = num_rows * kNumBlocks;
-    if constexpr (kNumBlocks % 4 == 0) {
-        vector_uint32_t hits2, hits3;
-        asc_duplicate_scalar(hits2, uint32_t{0});
-        asc_duplicate_scalar(hits3, uint32_t{0});
-        for (uint32_t b = 0; b < total_blocks; b += 4) {
-            vector_uint32_t v0, v1, v2, v3;
-            vector_bool eq0, eq1, eq2, eq3;
-            asc_loadalign_postupdate(v0, ptr, kStrideU32s);
-            asc_loadalign_postupdate(v1, ptr, kStrideU32s);
-            asc_loadalign_postupdate(v2, ptr, kStrideU32s);
-            asc_loadalign_postupdate(v3, ptr, kStrideU32s);
-            asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
-            asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
-            asc_eq_scalar(eq2, v2, sentinel_u32, tail_mask);
-            asc_eq_scalar(eq3, v3, sentinel_u32, tail_mask);
-            asc_select(hits0, ones, hits0, eq0);
-            asc_select(hits1, ones, hits1, eq1);
-            asc_select(hits2, ones, hits2, eq2);
-            asc_select(hits3, ones, hits3, eq3);
+    for (uint32_t r = 0; r < num_rows; ++ r) {
+        vector_uint32_t hits0, hits1;
+        asc_duplicate_scalar(hits0, uint32_t{0});
+        asc_duplicate_scalar(hits1, uint32_t{0});
+        if constexpr (kNumBlocks % 4 == 0) {
+            vector_uint32_t hits2, hits3;
+            asc_duplicate_scalar(hits2, uint32_t{0});
+            asc_duplicate_scalar(hits3, uint32_t{0});
+            #pragma unroll
+            for (uint32_t b = 0; b < kNumBlocks; b += 4) {
+                vector_uint32_t v0, v1, v2, v3;
+                vector_bool eq0, eq1, eq2, eq3;
+                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v2, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v3, ptr, kStrideU32s);
+                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq2, v2, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq3, v3, sentinel_u32, tail_mask);
+                asc_select(hits0, ones, hits0, eq0);
+                asc_select(hits1, ones, hits1, eq1);
+                asc_select(hits2, ones, hits2, eq2);
+                asc_select(hits3, ones, hits3, eq3);
+            }
+            asc_or(hits0, hits0, hits1, tail_mask);
+            asc_or(hits2, hits2, hits3, tail_mask);
+            asc_or(hits0, hits0, hits2, tail_mask);
+        } else {
+            #pragma unroll
+            for (uint32_t b = 0; b < kNumBlocks; b += 2) {
+                vector_uint32_t v0, v1;
+                vector_bool eq0, eq1;
+                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
+                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
+                asc_select(hits0, ones, hits0, eq0);
+                asc_select(hits1, ones, hits1, eq1);
+            }
+            asc_or(hits0, hits0, hits1, tail_mask);
         }
-        asc_or(hits0, hits0, hits1, tail_mask);
-        asc_or(hits2, hits2, hits3, tail_mask);
-        asc_or(hits0, hits0, hits2, tail_mask);
-    } else {
-        for (uint32_t b = 0; b < total_blocks; b += 2) {
-            vector_uint32_t v0, v1;
-            vector_bool eq0, eq1;
-            asc_loadalign_postupdate(v0, ptr, kStrideU32s);
-            asc_loadalign_postupdate(v1, ptr, kStrideU32s);
-            asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
-            asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
-            asc_select(hits0, ones, hits0, eq0);
-            asc_select(hits1, ones, hits1, eq1);
-        }
-        asc_or(hits0, hits0, hits1, tail_mask);
+        if constexpr (kWriteSummary)
+            asc_or(total_hits, total_hits, hits0, tail_mask);
+        asc_reduce_sum(hits0, hits0, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + r, hits0);
     }
-    asc_reduce_sum(hits0, hits0, tail_mask);
-    asc_storealign_1st(out_sentinel_count, hits0);
+    if constexpr (kWriteSummary) {
+        asc_reduce_sum(total_hits, total_hits, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + num_rows, total_hits);
+    }
 }
 
 } // namespace deep_gemm::mega_moe
