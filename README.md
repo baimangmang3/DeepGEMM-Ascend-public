@@ -192,7 +192,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 
 在主节点运行 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 0 --LL 0 --bs 256 1024` 可更新当前分支，再测普通路径的两个 BS。省略 `--LL` 时默认走低延迟路径，`--bs` 与 `--num-tokens` 等价。低延迟路径支持每卡最多 4096 tokens。
 
-主节点的 Git 代理地址为 `http://141.4.159.218:9600`。使用认证代理时，将带 URL 编码凭据的完整 URL 单独写入 `~/.config/megamoe/git-proxy`（权限 600）。Git 子进程会用同一 URL 设置 `http_proxy` 和 `https_proxy`。显式设置的 `MEGAMOE_GIT_PROXY` 优先，设为空字符串可直连。
+主节点的 Git 代理地址为 `http://141.4.83.208:9600`。使用认证代理时，将带 URL 编码凭据的完整 URL 单独写入 `~/.config/megamoe/git-proxy`（权限 600）。Git 子进程会用同一 URL 设置 `http_proxy` 和 `https_proxy`。显式设置的 `MEGAMOE_GIT_PROXY` 优先，设为空字符串可直连。
 
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
