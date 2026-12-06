@@ -783,7 +783,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                           __gm__ rmsnorm_type* rms_weight, float rms_eps, PipelineTimer<kTimer>& timer) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
-    constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
+    constexpr uint32_t num_first_wave_blocks = 2u;
 
     constexpr uint32_t kNumOutputSFPairs = 2;
     constexpr uint32_t kNumUBAlignmentBytes = 32;
@@ -1211,7 +1211,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
-        if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
+        if (comm::can_attempt_dispatch_pull(pull_finished, metadata_ready, pull.pool_block_idx, num_first_wave_blocks))
             advance_dispatch_pull();
         if (metadata_ready)
             advance_combine_push();

@@ -199,40 +199,88 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
     }
 
-    // Retire outgoing counts while the first warp builds incoming prefixes.
+    // Retire outgoing counts while building incoming prefixes.
     uint32_t num_contributed_m_blocks = 0;
-    for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
-        const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
-        uint32_t carry = 0, num_src_ranks = 0;
-        for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
-            const uint32_t src_rank_idx = src_rank_begin + thread_idx;
+    if constexpr ((kConfig.num_ranks == 32 || kConfig.num_ranks == 64) && kNumExpertsPerRank <= kNumAICores) {
+        if (core_idx < kNumExpertsPerRank) {
+            constexpr uint32_t kHalf = kConfig.num_ranks / 2;
+            const uint32_t warp = thread_idx / kNumThreadsPerWarp;
+            const uint32_t lane = thread_idx % kNumThreadsPerWarp;
+            const uint32_t source = warp * kHalf + lane;
+            __ubuf__ uint32_t totals[2];
+            __ubuf__ uint32_t nonempty[2];
             uint32_t prefix = 0;
-            if (src_rank_idx < kConfig.num_ranks) {
-                const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                    kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
-                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                *recv_count_ptr = 0;
-                prefix &= layout::kCountValueMask;
-                *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
+            if (warp < 2) {
+                if (lane < kHalf) {
+                    auto count = reinterpret_cast<__gm__ volatile uint32_t*>(
+                        kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(source, core_idx)));
+                    DG_SIMT_WAIT_UNTIL((prefix = *count) != 0,
+                        __asc_simt_vf::printf("MegaMoE count timeout: expert=%u source=%u\n", core_idx, source));
+                    *count = 0;
+                    prefix &= layout::kCountValueMask;
+                    *kWorkspace.expert_recv_stats.get_ptr(buffer, source * kNumExpertsPerRank + core_idx) = prefix;
+                }
+                const uint32_t n = asc_reduce_add(static_cast<uint32_t>(prefix != 0));
+                #pragma unroll
+                for (uint32_t offset = 1; offset < kNumThreadsPerWarp; offset *= 2) {
+                    const uint32_t before = asc_shfl_up(prefix, offset);
+                    if (lane >= offset) prefix += before;
+                }
+                if (lane == kHalf - 1) {
+                    totals[warp] = prefix;
+                    nonempty[warp] = n;
+                }
             }
-            num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
-            #pragma unroll
-            for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
-                const uint32_t previous = asc_shfl_up(prefix, lane_offset);
-                if (thread_idx >= lane_offset)
-                    prefix += previous;
+            asc_syncthreads();
+            if (warp < 2 && lane < kHalf) {
+                *kWorkspace.expert_src_m_end.get_ptr(buffer, core_idx * kConfig.src_m_end_gm_stride + source) =
+                    prefix + (warp == 1 ? totals[0] : 0u);
+                asc_threadfence();
             }
-            prefix += carry;
-            carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
-            if (src_rank_idx < kConfig.num_ranks)
-                src_m_end_ptr[src_rank_idx] = prefix;
+            // Both writing warps must retire their GM writes before lane 0 publishes the expert.
+            asc_syncthreads();
+            if (thread_idx == 0) {
+                const uint32_t total = totals[0] + totals[1];
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, core_idx) = get_src_m_stride(total, nonempty[0] + nonempty[1]);
+                if (cumulative_local_expert_recv_stats != nullptr)
+                    asc_atomic_add(cumulative_local_expert_recv_stats + core_idx, static_cast<int32_t>(total));
+                num_contributed_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(total);
+            }
         }
-        if (thread_idx == 0) {
-            *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
-            if (cumulative_local_expert_recv_stats != nullptr)
-                asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
-            num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
+    } else {
+        for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
+            const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
+            uint32_t carry = 0, num_src_ranks = 0;
+            for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
+                const uint32_t src_rank_idx = src_rank_begin + thread_idx;
+                uint32_t prefix = 0;
+                if (src_rank_idx < kConfig.num_ranks) {
+                    const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+                        kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                        __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    *recv_count_ptr = 0;
+                    prefix &= layout::kCountValueMask;
+                    *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
+                }
+                num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
+                #pragma unroll
+                for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
+                    const uint32_t previous = asc_shfl_up(prefix, lane_offset);
+                    if (thread_idx >= lane_offset)
+                        prefix += previous;
+                }
+                prefix += carry;
+                carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
+                if (src_rank_idx < kConfig.num_ranks)
+                    src_m_end_ptr[src_rank_idx] = prefix;
+            }
+            if (thread_idx == 0) {
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
+                if (cumulative_local_expert_recv_stats != nullptr)
+                    asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
+                num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
+            }
         }
     }
     if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
@@ -290,5 +338,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 }
 
 #undef DG_SIMT_WAIT_UNTIL
+
+// The first wave can pull as soon as advance_to observes the required expert prefixes.
+__aicore__ __forceinline__ bool can_attempt_dispatch_pull(bool pull_finished, bool metadata_ready,
+                                                         uint32_t pool_block_idx, uint32_t num_first_wave_blocks) {
+    return not pull_finished and (metadata_ready or pool_block_idx < num_first_wave_blocks);
+}
 
 } // namespace deep_gemm::mega_moe::comm
