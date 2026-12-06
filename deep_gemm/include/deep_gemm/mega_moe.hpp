@@ -404,20 +404,16 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 const uint32_t batch = min(poll->pending_count - start, kProbeBatchTokens);
                 for (uint32_t b = 0; b < batch; ++ b) {
                     const uint32_t tok = poll->pending[start + b].tok;
-                    const auto gm_row0 = reinterpret_cast<__gm__ uint8_t*>(
-                        combine_input + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden);
-                    if constexpr (kConfig.num_topk >= 2) {
-                        asc_set_gm2ub_loop_size(kConfig.num_topk, 1);
-                        asc_set_gm2ub_loop1_stride(static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes,
-                                                   kRouteMarksBytes);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kConfig.num_topk; ++ i) {
+                        const auto gm_row = reinterpret_cast<__gm__ uint8_t*>(
+                            combine_input + kConfig.get_combine_m_idx(i, tok) * kConfig.hidden);
+                        asc_copy_gm2ub_align(ub_probe_marks + b * kTokenMarksBytes + i * kRouteMarksBytes,
+                                             gm_row + kSentinelMarkOffsetBytes,
+                                             kNumSentinelBlocks, kSentinelMarkBytes, 0, 0, false,
+                                             asc_load_l2_cache_mode::NOTALLOC_DROP,
+                                             kSentinelStrideBytes, kSentinelMarkBytes);
                     }
-                    asc_copy_gm2ub_align(ub_probe_marks + b * kTokenMarksBytes,
-                                         gm_row0 + kSentinelMarkOffsetBytes,
-                                         kNumSentinelBlocks, kSentinelMarkBytes, 0, 0, false,
-                                         asc_load_l2_cache_mode::NOTALLOC_DROP,
-                                         kSentinelStrideBytes, kSentinelMarkBytes);
-                    if constexpr (kConfig.num_topk >= 2)
-                        asc_set_gm2ub_loop_size(1, 1);
                 }
                 notify<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
                 wait<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
@@ -962,7 +958,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             }
             // Quiet-phase gate B: keep AIV0 quiet while same-core AIV1 is still pushing/retiring URMA
             if (not aiv1_push_done) {
-                aiv1_push_done = asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, aiv_idx >> 1)) == sentinel_epoch;
+                aiv1_push_done = asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, aiv_idx >> 1)) >= sentinel_epoch;
                 if (not aiv1_push_done) {
                     comm::backoff(kSentinelQuietBackoffCycles);
                     return false;
