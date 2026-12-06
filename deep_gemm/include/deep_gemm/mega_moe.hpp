@@ -105,6 +105,7 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelCheckDone{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelProbeFull{4};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kSentinelProbeEmpty{4};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelTileReady{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kSentinelTileEmpty{4};
 // Both AIVs notify AIC when their local workspace reads have retired
@@ -920,6 +921,13 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         (kRawProbeBatch < kMaxResultTokens ? (kRawProbeBatch < kSentinelMaxProbeBatch ? kRawProbeBatch : kSentinelMaxProbeBatch) :
          (kMaxResultTokens < kSentinelMaxProbeBatch ? kMaxResultTokens : kSentinelMaxProbeBatch));
     __ubuf__ uint8_t* ub_probe_marks = kProbeBatchTokens > 0 ? ub_ptr<uint8_t>(1, 1, kProbeMarksAddr).ptr() : nullptr;
+    if constexpr (kConfig.combine_sentinel and kProbeBatchTokens > 0) {
+        if (reduce.num_remaining_tokens > 0) {
+            // Drain prior AIV1 ub_push_token MTE3 reads before MTE2 writes ub_probe_marks
+            notify<PIPE_MTE3, PIPE_MTE2>(kSentinelProbeEmpty);
+            wait<PIPE_MTE3, PIPE_MTE2>(kSentinelProbeEmpty);
+        }
+    }
 
     struct PreloadSlot { uint32_t tok = ~0u, valid = 0, pending = 0, loaded = 0, meta[kConfig.num_topk]{}; };
     struct SentinelPendingToken { uint32_t tok = ~0u, valid = 0; uint8_t route_rank[kConfig.num_topk]{}; };
