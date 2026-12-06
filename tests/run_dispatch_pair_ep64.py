@@ -161,7 +161,9 @@ def node(args):
     need(args.local_root.is_absolute() and not root.is_relative_to(run), "Use absolute node-local scratch")
     need(args.python.is_absolute() and args.python.is_file(), "Use absolute path to Region X Python")
     root.mkdir(parents=True, exist_ok=True)
-    local = root / "runs" / run.name / f"node_{n}"
+    # Independent coordinator jobs can both seal their inputs into a directory named "run".
+    run_id = hashlib.sha256(os.fsencode(run)).hexdigest()[:16]
+    local = root / "runs" / f"{run.name[:80]}-{run_id}" / f"node_{n}"
     with (root / "dispatch_pair.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         (control / f"start_once_{n}").mkdir()

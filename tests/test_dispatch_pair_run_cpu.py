@@ -6,14 +6,38 @@ import csv
 import io
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import run_dispatch_pair_ep64 as runner
 
 
 class TestDispatchPairRun(unittest.TestCase):
+    def test_independent_runs_with_the_same_basename_have_separate_node_directories(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scratch = root / "scratch"
+            paths = []
+            with patch.dict(sys.modules, fcntl=Mock(LOCK_EX=2, LOCK_NB=4)), patch.object(
+                    runner, "stage", side_effect=RuntimeError("stop before NPU setup")):
+                for job in ("first", "second"):
+                    run = root / job / "run"
+                    (run / "control").mkdir(parents=True)
+                    script = run / runner.FILES[0]
+                    script.touch()
+                    runner.save(run / "manifest.json", {"files": {script.name: runner.sha(script)}})
+                    args = Namespace(run=run, local_root=scratch, node=7, python=Path(sys.executable))
+                    with patch.object(runner, "__file__", str(script)):
+                        with self.assertRaisesRegex(RuntimeError, "stop before NPU setup"):
+                            runner.node(args)
+                        with self.assertRaises(FileExistsError):
+                            runner.node(args)
+                    paths.append(Path(runner.read(run / "control" / "abort_7.json")["local"]))
+            self.assertNotEqual(*paths)
+            self.assertTrue(all(path.is_dir() for path in paths))
+
     def test_requested_matrix(self):
         self.assertEqual(runner.case_matrix({}), ((1024, "balanced"),))
         self.assertEqual(runner.case_matrix({"all_batch_sizes": True}),
