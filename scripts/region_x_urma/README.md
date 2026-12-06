@@ -1,8 +1,22 @@
 # Region X EP64 Combine URMA 实验包
 
-固定 Flash H5120 / I2304 / E384 / TopK6 / shared1 / LL，单跑 BS1024 balanced。
+固定 Flash H5120 / I2304 / E384 / TopK6 / shared1 / LL，负载为 balanced。
 八个节点各八 rank。只测一窗 URMA，MTE 前向只做 BF16 和专家计数对照。
 实发跨机行数、profiler timer-off rank-max/min、v4 热态 trace 和审计回执都在一个 RUN。
+
+## 在 .180 宿主机一键运行八档 BS
+
+在此分支的仓库根目录执行：
+
+```bash
+bash scripts/run-pr5-ep64.sh
+```
+
+脚本用当前 checkout 的提交构建一次 wheel，8 台 `deepep_test` 容器在同一 EP64 会话中依次测试每卡 BS8、16、32、64、128、256、512、1024。跨机 Combine 开启 PR5 双 SQ URMA，同机使用 MTE。每档先逐 rank 对拍 BF16、专家计数和跨机行数，再热身 10 轮、采集 20 轮 timer-off 整核耗时，最后导出一轮 timer v4。八档全部通过后，主机打印各档耗时并在本次任务目录写入 `summary.json`。
+
+默认共享目录为 `/mnt/share/ep64-flash-region-x`，需在宿主机与八台容器中以相同路径挂载。.180 通过宿主机 SSH 在另外七台执行 `docker exec`。数据面地址默认读取主容器的 EP64 部署配置，也可通过 `DATA_HOSTS_FILE` 指定按 rank 排列的八个容器 IPv4 地址，每行一个。宿主机 SSH 目标可通过同序的 `SSH_HOSTS_FILE` 指定。若单独验证 POD Union V5 调度，设置 `UNION_PORT_ORDER` 为八台节点实际物理 Union 端口 ID，以空格分隔。
+
+下方的独立实验包入口默认运行单档 BS1024。
 
 ## 构建和封存
 

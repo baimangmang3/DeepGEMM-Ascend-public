@@ -20,6 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
+EP64_BATCH_SIZES = (8, 16, 32, 64, 128, 256, 512, 1024)
 WARMUP, SAMPLES, TIMER = 10, 20, 4
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
@@ -54,6 +55,12 @@ def save(path, data):
 
 def case_name(bs, routing):
     return f"bs{bs}_{routing}"
+
+
+def case_matrix(cfg):
+    if cfg.get("all_batch_sizes"):
+        return tuple((bs, "balanced") for bs in EP64_BATCH_SIZES)
+    return MATRIX
 
 
 def checked_wheel(tests, wheel):
@@ -106,7 +113,7 @@ def prepare(args):
     for name in ("control", "nodes"):
         (run / name).mkdir()
     save(run / "manifest.json", dict(**receipt, **union, hosts=hosts, port=args.port, timeout=args.timeout,
-                                    wheel=str(wheel), allow_alarm_node=None,
+                                    wheel=str(wheel), allow_alarm_node=None, all_batch_sizes=args.all_batch_sizes,
                                     files={name: sha(run / name) for name in FILES}))
     print(f"Prepared {run}; no NPU work started")
 
@@ -217,7 +224,7 @@ def node(args):
                             pass
             # All ranks are done with device timing before this node exits the worker.
             out = Path(tempfile.mkdtemp(dir=run / "nodes", prefix=".partial_"))
-            for bs, routing in MATRIX:
+            for bs, routing in case_matrix(cfg):
                 case = case_name(bs, routing)
                 tmp = out / case
                 tmp.mkdir()
@@ -279,7 +286,7 @@ def rank_worker(local_rank, run, package, out):
             timer = allocate_timer(base.buffer.device)
             case = MegaMoECase(group, num_max_tokens_per_rank=1024, activation_clamp=10.0,
                                with_baseline=False, base=base, **model)
-            for bs, routing in MATRIX:
+            for bs, routing in case_matrix(cfg):
                 dest = out / case_name(bs, routing)
                 if rank == 0:
                     print(f"{dest.name}: union_sync={union_sync or 'off'}, warmup={WARMUP}, "
@@ -316,6 +323,7 @@ def rank_worker(local_rank, run, package, out):
                 torch.npu.synchronize()
                 dist.barrier()
                 print(f"Rank {rank}: starting URMA correctness", flush=True)
+                case.y.fill_(float("nan"))
                 stats.zero_()
                 ctp_rows.fill_(-1)
                 case.run_fused(low_latency=True, combine_urma=True, cumulative_local_expert_recv_stats=stats)
@@ -378,7 +386,7 @@ def audit(run):
     cfg = read(run / "manifest.json")
     need(not any((run / "control").glob("abort_*.json")), "Aborted run; not complete")
     result = {}
-    for bs, routing in MATRIX:
+    for bs, routing in case_matrix(cfg):
         case = case_name(bs, routing)
         rows, pair_count, ctp_rows = [], 0, 0
         for rank in range(NODES * LOCAL):
@@ -437,6 +445,8 @@ def main():
     init, launch, worker = (sub.choices[name] for name in ("prepare", "node", "worker"))
     init.add_argument("--hosts", type=Path, required=True)
     init.add_argument("--wheel", type=Path, required=True)
+    init.add_argument("--all-batch-sizes", action="store_true",
+                      help="Run balanced BS8/16/32/64/128/256/512/1024 in the same EP64 session")
     init.add_argument("--port", type=int, required=True)
     init.add_argument("--timeout", type=int, default=2400)
     init.add_argument("--union-sync", choices=("v2", "v3", "v4", "v5"), help="POD Union 4x4 execution mode")
