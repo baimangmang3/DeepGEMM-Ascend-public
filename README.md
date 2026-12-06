@@ -204,6 +204,19 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### PR3：EP64 优化前后对比
+
+在 180 宿主机上从已部署 `deepep_test` 启动，脚本路径填容器内的 checkout：
+
+```bash
+docker exec -w /deepep-test/megamoe-ep64-results deepep_test \
+  bash /workspace/zzy/pr3-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr3_ep64_ab.sh
+```
+
+在同一套 64 卡部署上依次跑 `develop/main` 基线及其 PR3 适配提交，使用相同的 Flash 模型参数、`balanced` 负载和 LL，测试每卡 BS8、16、32、33、64、128、256、512、1024。两轮均使用 timer-off msprof，每档统计 30 轮中逐轮最慢 rank 的 P50、P95、P99。BS33 是小 batch 优化的边界对照。
+
+控制台和 `megamoe_pr3_ab_*/pr3_ab_comparison.csv` 输出每档优化前后耗时及降幅。降幅为正表示耗时下降。两轮原始结果保存在该目录的 `before/` 和 `after/`。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。
