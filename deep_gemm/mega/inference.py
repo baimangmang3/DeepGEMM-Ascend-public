@@ -5,6 +5,7 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
+from .pod_union_policy import POD_UNION_SYNC_MODES
 
 BLOCK_N = _C._mega_moe_block_n
 
@@ -51,10 +52,9 @@ class SymmBuffer:
         self.activation = activation
 
         port_ids = None if union_port_ids is None else tuple(union_port_ids)
-        sync_modes = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5, 'v5-m128': 6}
-        if union_sync not in sync_modes:
+        if union_sync not in POD_UNION_SYNC_MODES:
             raise ValueError("union_sync must be 'v2', 'v3', 'v4', 'v5' or 'v5-m128'")
-        sync_mode = sync_modes[union_sync]
+        sync_mode = POD_UNION_SYNC_MODES[union_sync]
         if base is not None:
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')

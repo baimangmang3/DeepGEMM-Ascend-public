@@ -39,7 +39,7 @@ BS32、256 的 balanced 用例沿用 V4 混合块，保留原块大小和有效�
 
 ## BS256 的 M128 实验
 
-`union_sync='v5-m128'` 显式选择 BS256 的 URMA 路径，buffer capacity 取 256，发起时传 `low_latency=True, combine_urma=True`。默认选路沿用 mix0。EP64 Flash balanced 每个专家从本组和跨组各收 128 行。rank 0–31 先按专家顺序处理 G1 的六块，再处理 G2 的六块。rank 32–63 镜像执行，先处理 G2。两组边界没有对齐到 M128 或 ring 装不下时，沿用有界的 V4 分段。
+`union_sync='v5-m128'` 显式选择 BS256 的 URMA 路径，buffer capacity 取 256，发起时传 `low_latency=True, combine_urma=True`。EP64 Flash 的默认测试入口在 balanced、capacity 256、BF16 且 RMSNorm 关闭时选择这条路径，其余 BS256 沿用 V0 URMA。EP64 Flash balanced 每个专家从本组和跨组各收 128 行。rank 0–31 先按专家顺序处理 G1 的六块，再处理 G2 的六块。rank 32–63 镜像执行，先处理 G2。两组边界没有对齐到 M128 或 ring 装不下时，沿用有界的 V4 分段。
 
 每卡 routed GEMM 的 M-block 从 6 增至 12，共享专家从 1 增至 2。L1B 地址、K 分块、URMA WQE 提交和 ring 完成协议沿用现有实现。相同的 48 个 ring 槽按 128 行分配，三个 routed payload ring 变小，进度与行元数据按新的块数分配。
 
