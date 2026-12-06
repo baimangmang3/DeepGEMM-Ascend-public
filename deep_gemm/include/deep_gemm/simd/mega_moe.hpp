@@ -252,4 +252,56 @@ __simd_vf__ inline void vf_rms_norm(__ubuf__ rmsnorm_type* row, __ubuf__ rmsnorm
     }
 }
 
+// Fill a 256B-aligned UB uint32_t buffer with a scalar value.
+template <uint32_t kNumU32s>
+__simd_vf__ inline void vf_fill_u32(__ubuf__ uint32_t* dst, uint32_t value) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    static_assert(kNumU32s % kElemsPerVec == 0);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t v;
+    asc_duplicate_scalar(v, value);
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumU32s; i += kElemsPerVec)
+        asc_storealign(dst + i, v, mask_b32);
+}
+
+// Check whether a 256B-aligned BF16 row (as kRowU32s uint32_t lanes) contains any sentinel word.
+// Stores 0 into *out_sentinel_count iff no uint32_t lane equals sentinel_u32.
+template <uint32_t kRowU32s>
+__simd_vf__ inline void vf_check_sentinel_row(__ubuf__ uint32_t* row, __ubuf__ uint32_t* out_sentinel_count,
+                                              uint32_t sentinel_u32) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kUnroll = 4;
+    static_assert(kRowU32s % (kUnroll * kElemsPerVec) == 0);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t ones, hits0, hits1, hits2, hits3;
+    asc_duplicate_scalar(ones, uint32_t{1});
+    asc_duplicate_scalar(hits0, uint32_t{0});
+    asc_duplicate_scalar(hits1, uint32_t{0});
+    asc_duplicate_scalar(hits2, uint32_t{0});
+    asc_duplicate_scalar(hits3, uint32_t{0});
+    auto ptr = row;
+    for (uint32_t i = 0; i < kRowU32s; i += kUnroll * kElemsPerVec) {
+        vector_uint32_t v0, v1, v2, v3;
+        vector_bool eq0, eq1, eq2, eq3;
+        asc_loadalign_postupdate(v0, ptr, kElemsPerVec);
+        asc_loadalign_postupdate(v1, ptr, kElemsPerVec);
+        asc_loadalign_postupdate(v2, ptr, kElemsPerVec);
+        asc_loadalign_postupdate(v3, ptr, kElemsPerVec);
+        asc_eq_scalar(eq0, v0, sentinel_u32, mask_b32);
+        asc_eq_scalar(eq1, v1, sentinel_u32, mask_b32);
+        asc_eq_scalar(eq2, v2, sentinel_u32, mask_b32);
+        asc_eq_scalar(eq3, v3, sentinel_u32, mask_b32);
+        asc_select(hits0, ones, hits0, eq0);
+        asc_select(hits1, ones, hits1, eq1);
+        asc_select(hits2, ones, hits2, eq2);
+        asc_select(hits3, ones, hits3, eq3);
+    }
+    asc_or(hits0, hits0, hits1, mask_b32);
+    asc_or(hits2, hits2, hits3, mask_b32);
+    asc_or(hits0, hits0, hits2, mask_b32);
+    asc_reduce_sum(hits0, hits0, mask_b32);
+    asc_storealign_1st(out_sentinel_count, hits0);
+}
+
 } // namespace deep_gemm::mega_moe

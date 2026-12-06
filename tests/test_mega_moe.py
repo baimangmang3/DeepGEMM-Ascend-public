@@ -283,7 +283,7 @@ def check_correctness(case, num_runs, low_latency=None):
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
-            if low_latency is None and not case.combine_urma and seed_offset == 0:
+            if low_latency is None and not case.combine_urma and not case.buffer._combine_sentinel and seed_offset == 0:
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
@@ -383,7 +383,7 @@ def test(local_rank, args):
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            5 if policies[config].union_sync == 'v5' else 0, bool(args.combine_sentinel))[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
@@ -398,7 +398,8 @@ def test(local_rank, args):
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
+            union_port_ids=rank_hosts if union_sync else None,
+            combine_sentinel=bool(args.combine_sentinel))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(rank_hosts)
         bases[union_sync] = base
@@ -440,7 +441,7 @@ def test(local_rank, args):
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if (not args.skip_correctness and args.low_latency is None
-                            and not case.combine_urma and config[3] <= 4096):
+                            and not case.combine_urma and not case.buffer._combine_sentinel and config[3] <= 4096):
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
             finally:
@@ -455,7 +456,8 @@ def test(local_rank, args):
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
                 if local_rank == 0:
-                    print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
+                    sentinel_tag = ' | Sentinel=1' if args.combine_sentinel else ''
+                    print(f'{config} | Combine={policies[case_config].backend}{sentinel_tag} | ', end='', flush=True)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -543,6 +545,8 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--combine-sentinel', type=int, choices=(0, 1), default=0,
+                        help='use barrier-free sentinel polling for LL Combine (requires --low-latency=1, --rms-norm=0)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
@@ -570,6 +574,8 @@ if __name__ == '__main__':
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.combine_sentinel and (args.low_latency is False or args.rms_norm):
+        parser.error('--combine-sentinel=1 requires --low-latency=1 and --rms-norm=0')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 

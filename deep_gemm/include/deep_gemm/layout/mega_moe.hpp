@@ -32,6 +32,10 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+// Non-canonical BF16 NaN sentinel for barrier-free combine polling (hardware FP units emit canonical qNaN 0x7FC0)
+constexpr uint16_t kCombineSentinelU16 = 0x7F81u;
+constexpr uint32_t kCombineSentinelU32 = (uint32_t{kCombineSentinelU16} << 16) | kCombineSentinelU16;
+constexpr uint64_t kCombineSentinelU64 = (uint64_t{kCombineSentinelU32} << 32) | kCombineSentinelU32;
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -90,6 +94,7 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool combine_sentinel = false;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
