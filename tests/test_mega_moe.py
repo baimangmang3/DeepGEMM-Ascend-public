@@ -371,7 +371,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
     check_ab = (num_ranks == 64 and args.low_latency is True and args.routing == 'balanced'
-                and args.combine_policy == 'mte' and args.samples_dir is not None)
+                and args.combine_policy == 'auto' and args.samples_dir is not None)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -466,7 +466,8 @@ def test(local_rank, args):
                 if check_ab:
                     packed = case.buffer.x.dtype == torch.uint8
                     activation = 'a4w4' if packed else 'a8w4'
-                    wire = os.environ['DG_MEGA_MOE_LL_COMBINE'] if packed else 'bf16'
+                    transport = policies[case_config].backend
+                    wire = os.environ['DG_MEGA_MOE_LL_COMBINE'] if packed and transport == 'mte' else 'bf16'
                     case.y.fill_(float('nan'))
                     counts = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
                     sync_before_forward(group)
@@ -474,7 +475,7 @@ def test(local_rank, args):
                     if not (torch.isfinite(result).all().item() and counts.eq(num_tokens).all().item()):
                         raise RuntimeError(f'Rank {rank} BS={num_tokens}: nonfinite output or incorrect expert counts')
                     print(f'\nPR9 check BS={num_tokens} rank={rank} activation={activation} '
-                          f'Combine={policies[case_config].backend} wire={wire}', flush=True)
+                          f'Combine={transport} wire={wire}', flush=True)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
