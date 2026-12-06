@@ -22,7 +22,7 @@ class SymmBuffer:
     Use base to share one allocation across sequential configurations.
     Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
-    or 'v5' for bounded Combine lag with fixed M-blocks.
+    or 'v5' for bounded Combine lag. 'v5-m128' is an opt-in BS256 experiment with capacity 256.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -37,7 +37,7 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5', 'v5-m128'] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -51,9 +51,10 @@ class SymmBuffer:
         self.activation = activation
 
         port_ids = None if union_port_ids is None else tuple(union_port_ids)
-        if union_sync not in (None, 'v2', 'v3', 'v4', 'v5'):
-            raise ValueError("union_sync must be 'v2', 'v3', 'v4' or 'v5'")
-        sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5}[union_sync]
+        sync_modes = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5, 'v5-m128': 6}
+        if union_sync not in sync_modes:
+            raise ValueError("union_sync must be 'v2', 'v3', 'v4', 'v5' or 'v5-m128'")
+        sync_mode = sync_modes[union_sync]
         if base is not None:
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')

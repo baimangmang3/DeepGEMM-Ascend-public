@@ -50,7 +50,7 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
 
 constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
 
-enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5};
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5, kV5M128 = 6};
 constexpr uint32_t kPodFixedMSchedule = 1, kPodLagSchedule = 2;
 
 // V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
@@ -92,7 +92,10 @@ struct Config {
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
-    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
+    const bool pod_union_m128 = pod_union_sync == PodUnionSync::kV5M128;
+    const bool pod_union_lag = pod_union_sync == PodUnionSync::kV5 or pod_union_m128;
+    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_lag;
+    const uint32_t block_m = pod_union_m128 ? 128 : BLOCK_M;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -100,13 +103,13 @@ struct Config {
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
     const uint64_t num_src_indices = static_cast<uint64_t>(num_experts) * num_src_slots_per_expert;
-    const uint32_t num_padded_shared_rows = aligned(num_max_tokens_per_rank, BLOCK_M);
+    const uint32_t num_padded_shared_rows = aligned(num_max_tokens_per_rank, block_m);
 
-    const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
-    const uint64_t num_full_pool_rows = get_num_max_m_blocks() * BLOCK_M;
+    const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, block_m) : 0;
+    const uint64_t num_full_pool_rows = get_num_max_m_blocks() * block_m;
 
     // Size from the registered limit, not active T
-    const uint64_t num_ring_rows = static_cast<uint64_t>(get_num_ring_blocks()) * BLOCK_M;
+    const uint64_t num_ring_rows = static_cast<uint64_t>(get_num_ring_blocks()) * block_m;
 
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
@@ -119,17 +122,17 @@ struct Config {
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
     constexpr __aicore__ uint32_t get_num_shared_linear1_n_blocks() const { return shared_intermediate_hidden / (BLOCK_N / 2); }
 
-    // Reserve for the larger of normal (BLOCK_M) and low-latency (BLOCK_M / 2, T <= kNumFastSrcSlotsPerExpert)
+    // Reserve for the larger of normal (block_m) and low-latency (block_m / 2, T <= kNumFastSrcSlotsPerExpert)
     constexpr __aicore__ uint64_t get_num_max_m_blocks() const {
-        const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
+        const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, block_m);
         const uint32_t ll_tokens = num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert;
-        const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, BLOCK_M / 2);
+        const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, block_m / 2);
         return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_phases ? 2 : 1) * (num_experts / num_ranks);
     }
 
     template <bool kLowLatency>
     constexpr __aicore__ __attribute__((always_inline)) uint32_t get_routed_m_blocks(uint32_t num_tokens) const {
-        return ceil_div(num_tokens, BLOCK_M);
+        return ceil_div(num_tokens, block_m);
     }
 
     constexpr __aicore__ uint32_t get_num_max_progress_blocks() const {
@@ -182,7 +185,7 @@ struct Config {
     }
 
     constexpr __aicore__ uint64_t get_ring_m_idx(uint32_t pool_block_idx, uint32_t m_idx_in_block = 0) const {
-        return static_cast<uint64_t>(get_ring_block_idx(pool_block_idx)) * BLOCK_M + m_idx_in_block;
+        return static_cast<uint64_t>(get_ring_block_idx(pool_block_idx)) * block_m + m_idx_in_block;
     }
 };
 

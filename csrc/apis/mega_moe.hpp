@@ -34,13 +34,15 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
                    union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
-                   union_sync == layout::PodUnionSync::kV5,
+                   union_sync == layout::PodUnionSync::kV5 or union_sync == layout::PodUnionSync::kV5M128,
                    "Invalid POD Union sync mode {}", pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
                    "POD Union phases require EP32 or EP64");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
+    DJ_HOST_ASSERT(union_sync != layout::PodUnionSync::kV5M128 or num_max_tokens_per_rank == 256,
+                   "POD Union v5-m128 requires capacity 256");
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     DJ_HOST_ASSERT(num_shared_experts <= 2);
     DJ_HOST_ASSERT(hidden > 0 and hidden % (layout::BLOCK_N * kNumLocalityDomains) == 0);
@@ -208,6 +210,8 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+    DJ_HOST_ASSERT(!workspace.config.pod_union_m128 or (num_tokens == 256 and combine_urma),
+                   "POD Union v5-m128 requires BS256 and Combine URMA (rank={})", rank_idx);
     DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
                    low_latency.value_or(false) and handle.combine_urma_rows.defined()),
                    "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
