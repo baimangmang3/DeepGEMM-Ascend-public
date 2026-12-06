@@ -110,8 +110,11 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_V> kSentinelTileEmpty{4};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
-// Sentinel polling UB scratch (tile matches hidden's alignment divisor) and adaptive backoff bounds
-constexpr uint32_t kSentinelTileBytes = layout::BLOCK_N * kNumLocalityDomains * sizeof(bfloat16_t);
+// Sentinel polling UB scratch (per-512B trailing 32B marks) and adaptive backoff bounds
+constexpr uint32_t kSentinelStrideBytes = static_cast<uint32_t>(layout::kNumBufferAlignmentBytes);
+constexpr uint32_t kSentinelMarkBytes = kDataBlockBytes;
+constexpr uint32_t kSentinelMarkOffsetBytes = kSentinelStrideBytes - kSentinelMarkBytes;
+constexpr uint32_t kSentinelTileBytes = static_cast<uint32_t>(sizeof(vector_uint32_t));
 constexpr uint32_t kSentinelResultBytes = static_cast<uint32_t>(sizeof(vector_uint32_t));
 constexpr uint64_t kSentinelBackoffMinCycles = 64u;
 constexpr uint64_t kSentinelBackoffInitCycles = 64u;
@@ -256,21 +259,25 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             constexpr uint32_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
             constexpr uint32_t kRowU32s = kRowBytes / sizeof(uint32_t);
             constexpr uint32_t kRowU64s = kRowBytes / sizeof(uint64_t);
-            constexpr uint32_t kResetBurstNum = kRowBytes / kSentinelTileBytes;
+            constexpr uint32_t kStrideU32s = kSentinelStrideBytes / sizeof(uint32_t);
+            constexpr uint32_t kMarkU32s = kSentinelMarkBytes / sizeof(uint32_t);
+            constexpr uint32_t kFirstMarkU64Offset = kSentinelMarkOffsetBytes / sizeof(uint64_t);
+            constexpr uint32_t kNumSentinelBlocks = kRowBytes / kSentinelStrideBytes;
             constexpr uint32_t kMaxCands = kPreloadStages * kConfig.num_topk;
-            static_assert(kRowBytes % kSentinelTileBytes == 0);
+            static_assert(kRowBytes % kSentinelStrideBytes == 0 and kSentinelMarkBytes <= kSentinelTileBytes);
             static_assert(kMaxCands <= kSentinelResultBytes / sizeof(uint32_t));
             const auto combine_input_u64 = reinterpret_cast<__gm__ uint64_t*>(combine_input);
+            const auto ub_sentinel_u8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_sentinel_tile);
 
             for (bool emitted = true; emitted and state.num_remaining_tokens > 0;) {
                 emitted = false;
                 uint8_t cand_slot[kMaxCands];
                 uint8_t cand_input[kMaxCands];
                 __ubuf__ uint32_t* cand_ub[kMaxCands];
-                __gm__ bfloat16_t* cand_gm[kMaxCands];
+                __gm__ uint8_t* cand_gm[kMaxCands];
                 uint32_t num_cands = 0;
 
-                // Stage 1: refill slots, load ready shared inputs, and short-circuit probe routed endpoints
+                // Stage 1: refill slots, load ready shared inputs, and short-circuit probe first/last 512B sentinel marks
                 #pragma unroll
                 for (uint32_t s = 0; s < kPreloadStages; ++ s) {
                     auto& slot = slots[s];
@@ -298,7 +305,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         routed_pending &= routed_pending - 1u;
                         const uint64_t row_idx = kConfig.get_combine_m_idx(i, slot.tok);
                         const auto row_u64 = combine_input_u64 + row_idx * kRowU64s;
-                        if (asc_load_dev(row_u64) == layout::kCombineSentinelU64 or
+                        if (asc_load_dev(row_u64 + kFirstMarkU64Offset) == layout::kCombineSentinelU64 or
                             asc_load_dev(row_u64 + kRowU64s - 1) == layout::kCombineSentinelU64) {
                             state.blocking_rank_idx = slot.meta[i] >> 24;
                             continue;
@@ -309,17 +316,18 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         cand_slot[num_cands] = static_cast<uint8_t>(s);
                         cand_input[num_cands] = static_cast<uint8_t>(i);
                         cand_ub[num_cands] = reinterpret_cast<__ubuf__ uint32_t*>(dst_ub);
-                        cand_gm[num_cands] = src_gm;
+                        cand_gm[num_cands] = reinterpret_cast<__gm__ uint8_t*>(src_gm);
                         ++ num_cands;
                     }
                 }
 
-                // Stage 2: batched SIMD sentinel verification in UB + async single-burst MTE3 row reset
+                // Stage 2: batched SIMD check of trailing 32B marks per 512B block
+                uint64_t reset_mask = 0;
                 if (num_cands > 0) {
                     notify<PIPE_MTE2, PIPE_V>(kSentinelLoadFull);
                     wait<PIPE_MTE2, PIPE_V>(kSentinelLoadFull);
                     for (uint32_t c = 0; c < num_cands; ++ c)
-                        vf_check_sentinel_row<kRowU32s>(cand_ub[c], ub_check_results + c, layout::kCombineSentinelU32);
+                        vf_check_sentinel_row<kRowU32s, kStrideU32s, kMarkU32s>(cand_ub[c], ub_check_results + c, layout::kCombineSentinelU32);
                     notify<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     wait<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     const auto res_ptr = reinterpret_cast<__ubuf__ volatile uint32_t*>(ub_check_results);
@@ -327,14 +335,14 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         const uint32_t s = cand_slot[c], i = cand_input[c];
                         if (res_ptr[c] == 0) {
                             slots[s].pending &= ~(1u << i);
-                            asc_copy_ub2gm_align(cand_gm[c], ub_sentinel_tile, kResetBurstNum, kSentinelTileBytes,
-                                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelTileBytes, 0);
+                            reset_mask |= uint64_t{1} << c;
                         } else {
                             state.blocking_rank_idx = slots[s].meta[i] >> 24;
                         }
                     }
                 }
 
+                // Emit ready reductions first so output MTE3 + kReduceEmpty are never blocked behind sentinel resets
                 #pragma unroll
                 for (uint32_t s = 0; s < kPreloadStages; ++ s) {
                     auto& slot = slots[s];
@@ -342,6 +350,15 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
                         slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
                     }
+                }
+
+                // Async single-instruction strided MTE3 reset of trailing 32B marks (16x less write traffic)
+                while (reset_mask != 0) {
+                    const uint32_t c = static_cast<uint32_t>(asc_ffz(~reset_mask));
+                    reset_mask &= reset_mask - 1u;
+                    asc_copy_ub2gm_align(cand_gm[c] + kSentinelMarkOffsetBytes, ub_sentinel_u8,
+                                         kNumSentinelBlocks, kSentinelMarkBytes,
+                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
                 }
             }
             return state.num_remaining_tokens == 0;

@@ -36,6 +36,7 @@ constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNu
 constexpr uint16_t kCombineSentinelU16 = 0x7F81u;
 constexpr uint32_t kCombineSentinelU32 = (uint32_t{kCombineSentinelU16} << 16) | kCombineSentinelU16;
 constexpr uint64_t kCombineSentinelU64 = (uint64_t{kCombineSentinelU32} << 32) | kCombineSentinelU32;
+constexpr uint32_t kNumRecvCountSlots = 2;
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -161,9 +162,11 @@ struct Config {
         return (src_idx / 8 * (num_experts / num_ranks) + local_expert_idx) * 8 + src_idx % 8;
     }
 
-    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(uint32_t src_rank_idx, uint32_t local_expert_idx) const {
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(
+        uint32_t src_rank_idx, uint32_t local_expert_idx, uint32_t slot_idx = 0) const {
         // Use fixed source slices within the existing count allocation.
-        return static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
+        return static_cast<uint64_t>(slot_idx) * kNumMaxExperts +
+               static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
@@ -259,8 +262,9 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
+    // Sentinel mode double-buffers expert_recv_count by (epoch & 1) to avoid per-step peer retirement checks.
+    Buffer<uint32_t> expert_recv_count{next_offset, static_cast<uint64_t>(config.combine_sentinel ? kNumRecvCountSlots : 1u) * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
