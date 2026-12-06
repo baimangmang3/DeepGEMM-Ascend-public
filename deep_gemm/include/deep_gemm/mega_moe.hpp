@@ -117,7 +117,7 @@ constexpr uint32_t kSentinelTileBytes = static_cast<uint32_t>(sizeof(vector_uint
 constexpr uint32_t kSentinelResultBytes = static_cast<uint32_t>(sizeof(vector_uint32_t));
 constexpr uint64_t kSentinelBackoffMinCycles = 64u;
 constexpr uint64_t kSentinelBackoffInitCycles = 64u;
-constexpr uint64_t kSentinelBackoffMaxCycles = 256u;
+constexpr uint64_t kSentinelBackoffMaxCycles = 128u;
 
 template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t sentinel_scratch_bytes() {
@@ -665,8 +665,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     static_assert(not kConfig.combine_sentinel or kPreloadStages > 0, "Combine sentinel polling requires full-row UB preload");
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, loaded = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     uint64_t sentinel_backoff = kSentinelBackoffInitCycles;
-    // AIV1 enters combine_reduce after finishing its own pushes, so start in non-destructive streaming mode
-    uint8_t sentinel_mode = static_cast<uint8_t>(aiv_idx & 1u);
+    // AIV1 enters combine_reduce after finishing its own pushes: use fused mode immediately when <= 0.5 tok/AIV
+    uint8_t sentinel_mode = (aiv_idx & 1u) != 0 ? (num_tokens <= kNumAICores ? uint8_t{2} : uint8_t{1}) : uint8_t{0};
     // 这段包含轮询、预取和归约发射，不是纯等待。
     timer.start(AIV_FINAL_REDUCE_POLL);
     comm::wait_until([&]() __aicore__ {
