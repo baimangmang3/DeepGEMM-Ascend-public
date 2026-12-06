@@ -14,6 +14,10 @@ constexpr layout::Workspace kWorkspace{kConfig};
 constexpr layout::Workspace kV2Workspace{kV2Config};
 constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV4}};
 constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
+constexpr layout::Workspace kM128Workspace{{64, 384, 1, 256, 6, 5120, 2304, layout::PodUnionSync::kV5M128}};
+constexpr layout::Workspace kBS256Workspace{{64, 384, 1, 256, 6, 5120, 2304}};
+static_assert(kM128Workspace.config.block_m == 128 and kM128Workspace.config.num_ring_rows == 6144);
+static_assert(kM128Workspace.num_aligned_bytes < kBS256Workspace.num_aligned_bytes);
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 constexpr layout::Workspace kEP32Workspace{
@@ -68,7 +72,8 @@ static void test_source_groups(uint32_t rank, bool empty_own_group) {
 template <const auto& kTestWorkspace = kWorkspace>
 static void test_task_order(uint32_t phase0, uint32_t total, uint8_t* buffer = nullptr) {
     constexpr uint32_t kSharedTokens = 1024;
-    constexpr uint32_t kSharedBlocks = kSharedTokens / layout::BLOCK_M;
+    constexpr auto& config = kTestWorkspace.config;
+    constexpr uint32_t kSharedBlocks = kSharedTokens / config.block_m;
     const std::array<uint32_t, 4> widths{
         kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
         kConfig.get_num_shared_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks()};
@@ -182,27 +187,29 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew) {
     test_task_order<kV4Workspace>(0, expected.size(), gm.data());
 }
 
-static void test_v5_lag() {
-    constexpr uint32_t split = 12, total = 24;
-    std::vector<uint8_t> gm(kV5Workspace.expert_src_m_stride.offset);
-    *kV5Workspace.pod_v4_schedule_ready.get_ptr(gm.data()) = layout::kPodLagSchedule;
+template <const auto& kLagWorkspace>
+static void test_v5_lag(uint32_t rows_per_source, uint32_t blocks_per_expert) {
+    constexpr auto& config = kLagWorkspace.config;
+    const uint32_t split = kLocalExperts * blocks_per_expert, total = split * 2;
+    std::vector<uint8_t> gm(kLagWorkspace.expert_src_m_stride.offset);
+    *kLagWorkspace.pod_v4_schedule_ready.get_ptr(gm.data()) = layout::kPodLagSchedule;
     for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
-        auto* prefix = kV5Workspace.expert_src_m_end.get_ptr(gm.data(), expert * kConfig.src_m_end_gm_stride);
-        for (uint32_t src = 0; src < kConfig.num_ranks; ++src)
-            prefix[src] = (src + 1) * 16;
+        auto* prefix = kLagWorkspace.expert_src_m_end.get_ptr(gm.data(), expert * config.src_m_end_gm_stride);
+        for (uint32_t src = 0; src < config.num_ranks; ++src)
+            prefix[src] = (src + 1) * rows_per_source;
     }
     for (uint32_t block = 0; block < total; ++block)
-        *kV5Workspace.pod_v4_segments.get_ptr(gm.data(), block) = block < split ? split : (1u << 24) | total;
+        *kLagWorkspace.pod_v4_segments.get_ptr(gm.data(), block) = block < split ? split : (1u << 24) | total;
 
     for (uint32_t rank : {0u, 32u}) {
-        sched::ExpertCursor<kV5Workspace, true> cursor{.rank_idx = rank};
+        sched::ExpertCursor<kLagWorkspace, true> cursor{.rank_idx = rank};
         for (uint32_t block = 0; block < total; ++block) {
-            assert(cursor.advance_to(gm.data(), block) == layout::BLOCK_M);
-            assert(cursor.local_expert_idx == block / 2 % kLocalExperts);
+            assert(cursor.advance_to(gm.data(), block) == config.block_m);
+            assert(cursor.local_expert_idx == block / blocks_per_expert % kLocalExperts);
             assert(cursor.first_src_rank == ((rank / 32) ^ (block / split)) * 32);
         }
     }
-    test_task_order<kV5Workspace>(split, total, gm.data());
+    test_task_order<kLagWorkspace>(split, total, gm.data());
 
     using layout::PodLagPhase;
     const std::array<std::array<uint32_t, 2>, 4> expected{{{split, split}, {total, 0}, {total, split}, {total, total}}};
@@ -213,7 +220,8 @@ static void test_v5_lag() {
 }
 
 int main() {
-    test_v5_lag();
+    test_v5_lag<kV5Workspace>(16, 2);
+    test_v5_lag<kM128Workspace>(4, 1);
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
         test_source_groups<kWorkspace>(rank, false);
         test_source_groups<kWorkspace>(rank, true);

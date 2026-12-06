@@ -101,7 +101,7 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
     constexpr uint32_t kMixedLimit = kConfig.get_num_ring_blocks() < layout::kNumCompletionMBlocks ?
         kConfig.get_num_ring_blocks() : layout::kNumCompletionMBlocks;
     const auto segments = kWorkspace.pod_v4_segments.get_ptr(buffer);
-    if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+    if constexpr (kConfig.pod_union_lag) {
         // 两组都能填满原版 M-block 且全部结果能留在 ring，才允许延后 C1。
         bool full_blocks = routed_blocks <= kConfig.get_num_ring_blocks();
         uint32_t local_blocks = 0;
@@ -109,8 +109,8 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
             const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
             const uint32_t total = asc_load_dev(prefix + kConfig.num_ranks - 1);
             const uint32_t lower = asc_load_dev(prefix + kGroupRanks - 1);
-            full_blocks = lower % layout::BLOCK_M == 0 and total % layout::BLOCK_M == 0;
-            local_blocks += (rank_idx < kGroupRanks ? lower : total - lower) / layout::BLOCK_M;
+            full_blocks = lower % kConfig.block_m == 0 and total % kConfig.block_m == 0;
+            local_blocks += (rank_idx < kGroupRanks ? lower : total - lower) / kConfig.block_m;
         }
         if (full_blocks and local_blocks != 0 and local_blocks < routed_blocks) {
             for (uint32_t i = 0; i < local_blocks; ++i)
@@ -351,7 +351,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if (num_expert_tokens == 0) continue;
             const uint32_t src_m_stride = asc_ldcg(kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx));
             // Match ExpertCursor: distribute M fracs across M-blocks
-            const uint32_t num_expert_m_blocks = simt::ceil_div(num_expert_tokens, layout::BLOCK_M);
+            const uint32_t num_expert_m_blocks = simt::ceil_div(num_expert_tokens, kConfig.block_m);
             const uint32_t num_m_fracs = simt::ceil_div(num_expert_tokens, FRAC_MN);
             const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
             const uint32_t num_larger_m_blocks = num_m_fracs % num_expert_m_blocks;
