@@ -218,6 +218,12 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### PR12 的 EP64 性能对比
+
+在 180 的 `deepep_test` 容器里，从结果目录执行验证分支中的 `bash /workspace/zzy/pr12-ep64-ab/DeepGEMM-Ascend-public/scripts/run_pr12_ep64_ab.sh`。脚本依次启动主线 `c69b0da` 与包含 PR12 `871c8e0` 的版本。两组使用相同的逐卡输出校验、balanced 输入、LL、时钟对齐和 timer-off msprof 采样。
+
+每卡 BS 为 8、16、32、64、128、256、512、1024。BS256 应从 V0 切换为 V5 M128，BS512/1024 均走 V5，其余均走 MTE。每档先核对 64 个 rank 的 BF16 输出，再比较 30 轮逐轮最慢 rank 的 P50/P95/P99。终端和 `megamoe_pr12_ab_*/pr12_ab_comparison.csv` 均列出两侧实际选路、耗时和降幅，正值表示加速。`before.path` 和 `after.path` 指向两组完整采样归档。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
