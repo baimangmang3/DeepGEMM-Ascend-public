@@ -37,9 +37,11 @@ struct UrmaChannels {
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const std::vector<uint32_t>& rank_hosts): rank_hosts(rank_hosts) {
+                 const std::vector<uint32_t>& rank_hosts, bool dispatch = false): rank_hosts(rank_hosts) {
         if (num_ranks == 1)
             return;
+        DJ_HOST_ASSERT(not dispatch or (rank_hosts.empty() and num_jetties == num_ranks - 1),
+                       "Dispatch URMA requires exactly one channel for every other rank");
 
         std::vector<uint32_t> rank_slots(num_ranks);
         uint32_t ranks_per_host = 0;
@@ -64,7 +66,7 @@ struct UrmaChannels {
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
         DJ_HOST_ASSERT(num_layers >= 2);
         const auto layer = layers[1];
-        const uint32_t num_lanes = urma::combine_num_lanes(num_ranks);
+        const uint32_t num_lanes = dispatch ? 1 : urma::combine_num_lanes(num_ranks);
         std::array<std::vector<CommLink>, urma::kCombineNumLanes> peers;
         std::vector<uint32_t> peer_ranks;
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {

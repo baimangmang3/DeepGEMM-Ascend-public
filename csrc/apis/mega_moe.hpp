@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -52,6 +53,18 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                               num_topk, hidden, intermediate_hidden, union_sync}};
 }
 
+static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
+                                                              uint32_t num_max_progress_blocks = 0) {
+    DJ_HOST_ASSERT(config.num_ranks == 2 * kNumAICores and config.pod_union_sync == layout::PodUnionSync::kOff,
+                   "Dispatch URMA requires EP64 and POD Union disabled");
+    return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+             config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
+            /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
+            /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
+            /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
+            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
+}
+
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
 struct SymmBuffer {
     torch::Tensor buffer;
@@ -59,10 +72,15 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    const bool dispatch_urma_write;
 
-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
+    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
+               bool dispatch_urma_write = false): dispatch_urma_write(dispatch_urma_write) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
+        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 2 * kNumAICores, "Dispatch URMA requires EP64");
         allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        if (dispatch_urma_write)
+            allocation->init_dispatch_urma();
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
@@ -76,6 +94,7 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
+        DJ_HOST_ASSERT(not dispatch_urma_write, "Dispatch URMA requires MTE Combine");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
@@ -100,6 +119,15 @@ struct SymmBuffer {
         return workspace;
     }
 
+    ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
+        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks);
+        DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
+                       "The view requires more progress blocks than its base reserves");
+        DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        num_max_progress_blocks = workspace.num_max_progress_blocks;
+        return workspace;
+    }
+
 private:
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
@@ -115,13 +143,13 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
+    bool dispatch_urma_write = false) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
-    auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
-        const auto workspace = handle.get_workspace(config);
-        const auto& buffer = handle.buffer;
+    const auto slice_workspace = [](const auto& workspace, const torch::Tensor& buffer) {
+        const auto& config = workspace.config;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
         const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
@@ -149,7 +177,16 @@ static auto get_symm_buffer_size_for_mega_moe(
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
     };
-    return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
+    auto slice_input_buffers = [config = workspace.config, slice_workspace, dispatch_urma_write](SymmBuffer& handle) {
+        DJ_HOST_ASSERT(handle.dispatch_urma_write == dispatch_urma_write,
+                       "Dispatch mode must match the registered buffer layout");
+        if (dispatch_urma_write)
+            return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer);
+        return slice_workspace(handle.get_workspace(config), handle.buffer);
+    };
+    const auto num_bytes = dispatch_urma_write ? get_dispatch_workspace(workspace.config).num_aligned_bytes
+                                               : workspace.num_aligned_bytes;
+    return std::make_tuple(num_bytes, std::function(slice_input_buffers));
 }
 
 static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
@@ -166,6 +203,13 @@ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch
     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
     return {static_cast<const uint8_t*>(weights.data_ptr()), static_cast<const int16_t*>(weights_sf.data_ptr())};
+}
+
+static std::array<int64_t, 3> get_dispatch_phase_trace_shape(int64_t record_capacity) {
+    DJ_HOST_ASSERT(record_capacity > 0 and record_capacity % 2 == 0 and
+                   record_capacity <= std::numeric_limits<uint32_t>::max() - 2,
+                   "Dispatch phase trace record capacity must be a positive even number");
+    return {kNumAICores + kNumAIVs, record_capacity + 2, 8};
 }
 
 static void fp8_fp4_mega_moe(
@@ -189,7 +233,8 @@ static void fp8_fp4_mega_moe(
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
     bool combine_urma, uint32_t pod_union_sync,
-    const std::function<void()>& before_launch
+    const std::function<void()>& before_launch,
+    const std::optional<torch::Tensor>& dispatch_phase_trace
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -201,13 +246,22 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(pod_union_sync == 0 or low_latency.value_or(false),
                    "POD Union 4x4 requires explicit low_latency=True (rank={})", rank_idx);
     // Use the registered layout dimensions, then validate tensors against them
-    const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts, pod_union_sync).config);
+    const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
+    const bool dispatch = handle.dispatch_urma_write;
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and not combine_urma and
+                                   pod_union_sync == 0 and not timer.has_value()),
+                   "Dispatch URMA requires explicit low_latency=True, MTE Combine, POD Union disabled, and no MegaMoE timer");
+    DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
+    const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
+    const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+    DJ_HOST_ASSERT(not dispatch or num_tokens <= ep64_dispatch::layout::kNumFastSrcSlotsPerExpert,
+                   "Dispatch URMA exceeds the low-latency token limit");
     DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
                    low_latency.value_or(false) and handle.combine_urma_rows.defined()),
                    "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
@@ -216,7 +270,8 @@ static void fp8_fp4_mega_moe(
     // Registered allocations must remain valid until completion
     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
     DJ_HOST_ASSERT(sym_buffer.dim() == 1 and sym_buffer.scalar_type() == torch::kInt8 and sym_buffer.is_contiguous());
-    DJ_HOST_ASSERT(sym_buffer.nbytes() >= workspace.num_aligned_bytes);
+    DJ_HOST_ASSERT(sym_buffer.nbytes() >=
+                   (dispatch ? dispatch_workspace->num_aligned_bytes : workspace.num_aligned_bytes));
     DJ_HOST_ASSERT(sym_buffer.device() == y.device());
     DJ_HOST_ASSERT(sym_buffer_ptrs == handle.buffer_ptrs and
                    sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
@@ -238,6 +293,48 @@ static void fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(rms_weight->scalar_type() == y.scalar_type() and rms_weight->is_contiguous());
         DJ_HOST_ASSERT(rms_weight->device() == y.device());
         DJ_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
+    }
+
+    uint64_t* trace_ptr = nullptr;
+    uint32_t trace_capacity = 0;
+    if (dispatch_phase_trace) {
+        const auto& trace = *dispatch_phase_trace;
+        DJ_HOST_ASSERT(trace.defined() and trace.device() == y.device() and trace.scalar_type() == torch::kInt64 and
+                       trace.is_contiguous() and trace.dim() == 3,
+                       "Dispatch phase trace requires a contiguous int64 tensor on the output device");
+        const auto geometry = get_dispatch_phase_trace_shape(trace.size(1) - 2);
+        DJ_HOST_ASSERT(trace.sizes() == c10::IntArrayRef(geometry.data(), geometry.size()),
+                       "Dispatch phase trace shape must match get_dispatch_phase_trace_shape(record_capacity)");
+        const auto trace_address = reinterpret_cast<uintptr_t>(trace.data_ptr());
+        DJ_HOST_ASSERT(trace_address % kL2SectorBytes == 0, "Dispatch phase trace must be aligned to an L2 sector");
+        const auto check_no_overlap = [&](const torch::Tensor& other) {
+            if (other.numel() == 0)
+                return;
+            const auto address = reinterpret_cast<uintptr_t>(other.data_ptr());
+            const bool overlaps = trace_address <= address
+                ? address - trace_address < trace.nbytes()
+                : trace_address - address < other.nbytes();
+            DJ_HOST_ASSERT(not overlaps, "Dispatch phase trace must not overlap another MegaMoE tensor");
+        };
+        check_no_overlap(sym_buffer);
+        check_no_overlap(handle.buffer_offsets);
+        check_no_overlap(y);
+        for (const auto* pair : {&l1_weights_tuple, &l2_weights_tuple}) {
+            check_no_overlap(std::get<0>(*pair));
+            check_no_overlap(std::get<1>(*pair));
+        }
+        for (const auto* pair : {&shared_l1_weights_tuple_opt, &shared_l2_weights_tuple_opt}) {
+            if (pair->has_value()) {
+                check_no_overlap(std::get<0>(pair->value()));
+                check_no_overlap(std::get<1>(pair->value()));
+            }
+        }
+        if (cumulative_local_expert_recv_stats)
+            check_no_overlap(*cumulative_local_expert_recv_stats);
+        if (rms_weight)
+            check_no_overlap(*rms_weight);
+        trace_ptr = reinterpret_cast<uint64_t*>(trace.data_ptr<int64_t>());
+        trace_capacity = static_cast<uint32_t>(geometry[1] - 2);
     }
 
     // Check stats counter
@@ -262,7 +359,7 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
-    launch_mega_moe({
+    const MegaMoEArgs args{
         .workspace = workspace,
         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
         .y = y,
@@ -278,15 +375,26 @@ static void fp8_fp4_mega_moe(
         .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
-    });
+    };
+    if (dispatch) {
+        const auto& channels = handle.allocation->dispatch_urma;
+        DJ_HOST_ASSERT(channels != nullptr and channels->channels.size() == num_ranks - 1 and
+                       channels->device_channels != nullptr, "Dispatch URMA channels were not initialized");
+        launch_dispatch_urma(args, *dispatch_workspace, static_cast<uint64_t*>(channels->device_channels),
+                             trace_ptr, trace_capacity);
+    } else {
+        launch_mega_moe(args);
+    }
 }
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
-        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
-             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, bool>(),
+             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"),
+             py::arg("dispatch_urma_write") = false)
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("dispatch_urma_write", &SymmBuffer::dispatch_urma_write)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
@@ -321,7 +429,8 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false);
+    m.def("get_dispatch_phase_trace_shape", &get_dispatch_phase_trace_shape, py::arg("record_capacity") = 4096);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -332,7 +441,7 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
-          py::arg("before_launch") = nullptr);
+          py::arg("before_launch") = nullptr, py::arg("dispatch_phase_trace") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
