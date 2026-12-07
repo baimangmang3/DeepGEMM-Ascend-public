@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v4: explicit polling envelopes and a bounded sidecar for early Dispatch/GMM1 tile IDs.
-constexpr int TIMER_PROTOCOL_VERSION = 4;
+// v5: one interval per Dispatch tile/lane and vector-complete SwiGLU quantization.
+constexpr int TIMER_PROTOCOL_VERSION = 5;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -16,7 +16,7 @@ enum FixedTiming {
 enum DynamicTimingType {
     AIV_DISPATCH_WAIT,
     AIV_DISPATCH_ISSUE,
-    AIV_DISPATCH_SYNC,
+    AIV_DISPATCH_BLOCK,
     AIV_GMM1_PROLOGUE_ISSUE,
     AIV_GMM2_PROLOGUE_ISSUE,
     AIC_GMM1_WAIT,
@@ -25,8 +25,8 @@ enum DynamicTimingType {
     AIC_GMM2_ISSUE,
     AIC_SHARED_GMM1_ISSUE,
     AIC_SHARED_GMM2_ISSUE,
-    AIV_SWIGLU_ISSUE,
-    AIV_SHARED_SWIGLU_ISSUE,
+    AIV_SWIGLU_QUANT,
+    AIV_SHARED_SWIGLU_QUANT,
     AIV_COMBINE_WAIT,
     AIV_SHARED_GMM2_WAIT,
     AIV_COMBINE_ISSUE,

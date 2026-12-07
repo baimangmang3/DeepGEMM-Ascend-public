@@ -74,13 +74,13 @@ class TestDispatchPairRun(unittest.TestCase):
                         mte_expert_counts=[1024] * 6, expert_counts=[1024] * 6,
                         ctp_rows=[168] * 32, expected_ctp_rows=5376, ctp_bytes=5376 * runner.ROW_BYTES))
                     rows = 2 if rank == 1 else 1
-                    runner.save(Path(f"{prefix}_timer.json"), dict(metadata={"timer_protocol": 4},
+                    runner.save(Path(f"{prefix}_timer.json"), dict(metadata={"timer_protocol": runner.TIMER},
                         traceEvents=[{"ph": "X", "name": "KERNEL_TIMING", "pid": rank}] * 96 +
-                        [{"ph": "X", "name": "AIV_DISPATCH_ISSUE_0", "pid": rank,
-                          "args": {"dispatch_rows": rows}}]))
+                        [{"ph": "X", "name": "AIV_DISPATCH_BLOCK_0", "pid": rank,
+                          "args": {"dispatch_pairs": rows - 1}}]))
                     trace_csv = Path(f"{prefix}_timer.csv")
-                    trace_csv.write_text("family,dispatch_rows\n" + "KERNEL_TIMING,\n" * 96 +
-                                         f"AIV_DISPATCH_ISSUE,{rows}\n")
+                    trace_csv.write_text("family,dispatch_pairs\n" + "KERNEL_TIMING,\n" * 96 +
+                                         f"AIV_DISPATCH_BLOCK,{rows - 1}\n")
             result = runner.audit(root)
             self.assertEqual(result["bs1024_balanced"]["rank_max_mean_us"], 163)
             self.assertEqual(result["bs1024_balanced"]["tagged_dispatch_pairs"], 1)

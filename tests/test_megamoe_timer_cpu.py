@@ -155,12 +155,12 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], 4)
+        self.assertEqual(trace['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
 
-    def test_runner_accepts_v4_trace_with_clock_alignment(self):
+    def test_runner_accepts_v5_trace_with_clock_alignment(self):
         from types import SimpleNamespace
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         runner_spec = importlib.util.spec_from_file_location('ep64_v4', runner_path)
@@ -204,8 +204,10 @@ class TimerTests(unittest.TestCase):
         raw.event(2, 'AIV_SHARED_GMM2_WAIT', 4500, 5000)
         raw.event(2, 'AIV_DISPATCH_ISSUE', 3250, 3400, tile=7, rows=2)
         raw.event(2, 'AIV1_SCHED_POLL', 2150, 3050)
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 3250, 3600, tile=7)
+        raw.event(2, 'AIV_SWIGLU_QUANT', 4100, 4500)
         with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(raw, directory, 12), 101)
+            self.assertEqual(timer.export_trace(raw, directory, 12), 103)
             stem = Path(directory) / 'rank0012_timer'
             result = json.loads(stem.with_suffix('.json').read_text())
             self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
@@ -221,6 +223,8 @@ class TimerTests(unittest.TestCase):
             self.assertEqual((wait['cat'], wait['tid'], wait['ts'], wait['dur']), ('native_wait', 2, 3.5, .5))
             self.assertEqual(by_name['AIC_SHARED_GMM1_ISSUE_0']['cat'], 'issue')
             self.assertEqual(by_name['AIV_DISPATCH_ISSUE_0']['args'], {'routed_tile': 7, 'dispatch_rows': 2})
+            self.assertEqual(by_name['AIV_DISPATCH_BLOCK_0']['args'], {'routed_tile': 7, 'dispatch_pairs': 0})
+            self.assertEqual(by_name['AIV_SWIGLU_QUANT_0']['dur'], .4)
             poll = by_name['AIV1_SCHED_POLL_0']
             self.assertEqual((poll['ph'], poll['s'], poll['cat'], poll['tid'], poll['ts'], poll['args']['duration_us']),
                              ('i', 't', 'poll_envelope', 2, 1.15, 0.9))

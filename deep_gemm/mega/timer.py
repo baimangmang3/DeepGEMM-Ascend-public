@@ -9,16 +9,16 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 4
+TIMER_PROTOCOL_VERSION = 5
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
 ]
 DYNAMIC_NAMES = [
-    'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC',
+    'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_BLOCK',
     'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE', 'AIC_GMM1_WAIT',
     'AIC_GMM2_WAIT', 'AIC_GMM1_ISSUE', 'AIC_GMM2_ISSUE', 'AIC_SHARED_GMM1_ISSUE',
-    'AIC_SHARED_GMM2_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE',
+    'AIC_SHARED_GMM2_ISSUE', 'AIV_SWIGLU_QUANT', 'AIV_SHARED_SWIGLU_QUANT',
     'AIV_COMBINE_WAIT', 'AIV_SHARED_GMM2_WAIT', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
     'AIV1_SCHED_POLL',
 ]
@@ -29,7 +29,7 @@ DYNAMIC_ITER_PER_CORE = (len(DYNAMIC_NAMES) + 15) // 16 * 16
 N_TIMING_COUNTER = N_CORE_COUNT * COUNTERS_PER_CORE
 N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
 MAX_TAGGED_ITER = 256
-TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
+TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_BLOCK', 'AIC_GMM1_ISSUE')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 TOTAL_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
@@ -48,6 +48,10 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family.endswith('_QUANT'):
+        return 'vector_completion'
+    if family == 'AIV_DISPATCH_BLOCK':
+        return 'block_interval'
     if family.endswith('_ISSUE'):
         return 'issue'
     if family.endswith('_WAIT'):
@@ -99,7 +103,9 @@ def decode(raw, rank=0):
                               + TAG_FAMILIES.index(family) * MAX_TAGGED_ITER + index])
                 if tag < 2 or (family != 'AIV_DISPATCH_ISSUE' and tag & 1):
                     raise ValueError(f'rank {rank} lane {lane}: missing or invalid {family}[{index}] tile tag {tag}')
-                tile = (tag >> 1) - 1
+                tile = ((tag & 0xffffffff) >> 1) - 1
+                if family == 'AIV_DISPATCH_BLOCK':
+                    rows = tag >> 32
                 if family == 'AIV_DISPATCH_ISSUE':
                     rows = 1 + (tag & 1)
             events.append((rank, core, LANES[lane_idx], family, index, start, end, tile, rows))
@@ -128,9 +134,10 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
-                         'routed_tile', 'dispatch_rows', 'category'))
+                         'routed_tile', 'dispatch_rows', 'category', 'dispatch_pairs'))
         for event in events:
-            writer.writerow((*event, category(event[3])))
+            is_block = event[3] == 'AIV_DISPATCH_BLOCK'
+            writer.writerow((*event[:8], None if is_block else event[8], category(event[3]), event[8] if is_block else None))
 
     with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
@@ -158,7 +165,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             if tile is not None:
                 event.setdefault('args', {})['routed_tile'] = tile
                 if rows is not None:
-                    event['args']['dispatch_rows'] = rows
+                    event['args']['dispatch_pairs' if family == 'AIV_DISPATCH_BLOCK' else 'dispatch_rows'] = rows
             json.dump(event, out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
@@ -169,7 +176,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
-                       dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
+                       dispatch_block='per-lane routed tile from admission to progress submission, including scheduler gaps',
+                       swiglu_quant='input wait through vector completion, before GM writeback',
                        tags=f'Rank-local routed M-tile; first {MAX_TAGGED_ITER} records per tagged family/lane',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))

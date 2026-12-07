@@ -850,6 +850,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
 
+    uint32_t dispatch_trace = 0, mixed_first_trace = 0, dispatch_pairs = 0;
     struct DispatchPullState {
         __gm__ uint32_t* src_m_end = nullptr;
         uint32_t pool_block_idx = 0;
@@ -891,6 +892,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
+            if constexpr (kTimer) {
+                dispatch_pairs = 0;
+                // Mixed Pod windows visit the same consecutive tiles twice.
+                if (kConfig.pod_union_fixed_m and v4_mixed and v4_pass == 1) {
+                    dispatch_trace = mixed_first_trace + (pull.pool_block_idx - v4_begin);
+                } else {
+                    dispatch_trace = timer.begin(AIV_DISPATCH_BLOCK);
+                    timer.annotate(AIV_DISPATCH_BLOCK, dispatch_trace, pull.pool_block_idx);
+                    if (kConfig.pod_union_fixed_m and v4_mixed and pull.pool_block_idx == v4_begin)
+                        mixed_first_trace = dispatch_trace;
+                }
+            }
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -952,15 +965,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kLowLatency) {
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
-                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
                     if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
                         return true;
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                timer.finish(AIV_DISPATCH_WAIT, trace);
-                timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
 
@@ -998,11 +1008,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
             const uint32_t rows = src_token_stride != 0 ? 2 : 1;
+            if constexpr (kTimer)
+                dispatch_pairs += rows == 2;
             const uint32_t src_stride = rows == 2 ? src_token_stride : 1;
             const uint32_t dst_stride = rows == 2 ? kNumAICores : 1;
             pull.stage_idx = (stage_idx + rows) % kNumPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
-            const auto trace = timer.begin(AIV_DISPATCH_ISSUE);
             // The paired A4 payload occupies one full-width UB stage.
             constexpr uint32_t row_bytes = kConfig.hidden / 2;
             copy_gm_to_ub(ub_pull_token[stage_idx],
@@ -1037,16 +1048,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             store_route(pool_m_idx, token_metadata);
             if (rows == 2)
                 store_route(pool_m_idx + kNumAICores, second_metadata);
-            timer.finish(AIV_DISPATCH_ISSUE, trace);
-            timer.annotate(AIV_DISPATCH_ISSUE, trace, pull.pool_block_idx, rows);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
+            if constexpr (kTimer)
+                timer.add_dispatch_pairs(dispatch_trace, dispatch_pairs);
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
-                const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
-                timer.finish(AIV_DISPATCH_SYNC, trace);
-                timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
+                timer.finish(AIV_DISPATCH_BLOCK, dispatch_trace);
             }
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
@@ -1123,8 +1132,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
             // Load route weights and wait for FIX
-            // The Linear1 wait runs on V; this interval records Scalar issue only.
-            TimerScope<kTimer> trace(timer, is_shared ? AIV_SHARED_SWIGLU_ISSUE : AIV_SWIGLU_ISSUE);
+            const auto quant_event = is_shared ? AIV_SHARED_SWIGLU_QUANT : AIV_SWIGLU_QUANT;
+            const auto quant_trace = timer.begin(quant_event);
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
@@ -1146,6 +1155,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             } else {
                 vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
                 pack_routed_rows(reinterpret_cast<__ubuf__ uint8_t*>(ub_output), stage_valid_m);
+            }
+            if constexpr (kTimer) {
+                constexpr PipeEvent<PIPE_V, PIPE_S> quant_done{1};
+                notify<PIPE_V, PIPE_S>(quant_done);
+                wait<PIPE_V, PIPE_S>(quant_done);
+                timer.finish(quant_event, quant_trace);
             }
             epi.m_idx_in_block += stage_valid_m;
 

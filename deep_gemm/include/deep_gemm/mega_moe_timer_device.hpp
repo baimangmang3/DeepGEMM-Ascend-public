@@ -42,10 +42,16 @@ public:
     __aicore__ void annotate(DynamicTimingType type, uint32_t index, uint32_t routed_tile, uint32_t rows = 1) {
         // Keep these four offsets in the same order as TAG_FAMILIES in timer.py.
         const int family = type == AIV_DISPATCH_WAIT ? 0 : type == AIV_DISPATCH_ISSUE ? 1 :
-            type == AIV_DISPATCH_SYNC ? 2 : type == AIC_GMM1_ISSUE ? 3 : -1;
+            type == AIV_DISPATCH_BLOCK ? 2 : type == AIC_GMM1_ISSUE ? 3 : -1;
         if (data_ != nullptr and lane_ < N_CORE_COUNT and index < MAX_TAGGED_ITER and family >= 0)
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2 + (rows - 1));
+    }
+    __aicore__ void add_dispatch_pairs(uint32_t index, uint32_t pairs) {
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and index < MAX_TAGGED_ITER and pairs) {
+            auto tag = data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + 2 * MAX_TAGGED_ITER + index;
+            asc_store_dev(tag, *tag + (static_cast<int64_t>(pairs) << 32));
+        }
     }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)

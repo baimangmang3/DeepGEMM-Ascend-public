@@ -20,7 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 4
+WARMUP, SAMPLES, TIMER = 10, 20, 5
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -409,9 +409,9 @@ def audit(run):
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:
                 csv_events = list(csv.DictReader(stream))
             need(len(csv_events) == len(events), f"Invalid cycle CSV: {case} rank {rank}")
-            pairs = sum(e["family"] == "AIV_DISPATCH_ISSUE" and e["dispatch_rows"] == "2" for e in csv_events)
-            need(pairs == sum(e["name"].startswith("AIV_DISPATCH_ISSUE_") and
-                             e.get("args", {}).get("dispatch_rows") == 2 for e in events),
+            pairs = sum(int(e["dispatch_pairs"]) for e in csv_events if e["family"] == "AIV_DISPATCH_BLOCK" and e["dispatch_pairs"])
+            need(pairs == sum(e.get("args", {}).get("dispatch_pairs", 0) for e in events
+                              if e["name"].startswith("AIV_DISPATCH_BLOCK_")),
                  f"Dispatch tag mismatch: {case} rank {rank}")
             pair_count += pairs
         columns = list(zip(*rows))
