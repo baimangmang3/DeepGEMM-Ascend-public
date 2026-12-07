@@ -28,6 +28,7 @@ enum class PhaseEvent : uint64_t {
     DispatchPackAfterPull = 59,
     DispatchInputWait = 60,
     DispatchPackWaitVeto = 61,
+    DispatchFirstExpertTrim = 62,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;

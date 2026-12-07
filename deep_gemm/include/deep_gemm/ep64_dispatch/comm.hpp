@@ -329,7 +329,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_threadfence();
         asc_syncthreads();
         if (core_idx == 0 and thread_idx == 0) {
-            *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
+            kWorkspace.dispatch_epoch.get_ptr(buffer)->epoch = next_epoch;
             if constexpr (not kLowLatency)
                 asc_threadfence();
         }
@@ -385,7 +385,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0) {
                 const uint64_t epoch_begin = trace.now();
-                DG_SIMT_WAIT_UNTIL(*reinterpret_cast<__gm__ volatile uint64_t*>(kWorkspace.dispatch_epoch.get_ptr(buffer)) >= next_epoch,
+                DG_SIMT_WAIT_UNTIL(*reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.dispatch_epoch.get_ptr(buffer)->epoch) >= next_epoch,
                     __asc_simt_vf::printf("MegaMoE local route initialization timeout: rank=%u core=%u\n", rank_idx, core_idx));
                 trace.end(PhaseEvent::MetadataSendEpochWait, epoch_begin);
             }

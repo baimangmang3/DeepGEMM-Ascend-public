@@ -867,7 +867,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
     if (core_idx == 0) {
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
-        const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
+        const uint64_t epoch = asc_load_dev(&kWorkspace.dispatch_epoch.get_ptr(buffer)->epoch);
         const auto retired = kWorkspace.retired.get_ptr(buffer);
         // Publish the epoch after recording the preceding metadata extent.
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
@@ -1725,6 +1725,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         pull.uniform_src_counts &= rows == rows_per_source;
                         previous = end;
                     }
+                    if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
+                        if (core_idx == 0 and pull.expert.local_expert_idx == 0) {
+                            // Use the verified prefix counts, not just the metadata hint.
+                            // The first routed block already consumes the skipped rows via MTE.
+                            const bool can_trim = pull.uniform_src_counts and pull.max_src_count == layout::kDispatchExpertChunkRows;
+                            asc_store_dev(&kWorkspace.dispatch_epoch.get_ptr(buffer)->first_packet_trim,
+                                          (dispatch_epoch << 1) | can_trim);
+                        }
+                    }
                 } else {
                     pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, pull.expert.local_expert_idx));
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.expert.num_expert_tokens;
@@ -1856,6 +1865,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         offset += src_slot_idx / chunk_rows * full_chunk_bytes;
                         packet_row = src_slot_idx % chunk_rows;
                         rows = min(rows - (src_slot_idx - packet_row), chunk_rows);
+                        if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
+                            if (expert == 0 and pull.uniform_src_counts and pull.max_src_count == chunk_rows) {
+                                // Use the same count predicate as the destination's trim grant.
+                                // Slots before this suffix are consumed by block zero's MTE path.
+                                if (packet_row < layout::kDispatchFirstMteRows)
+                                    trap();
+                                packet_row -= layout::kDispatchFirstMteRows;
+                                rows -= layout::kDispatchFirstMteRows;
+                            }
+                        }
                     }
                     const uint64_t required = (dispatch_epoch << expert_stamp_bits) | required_prefix;
                     const uint64_t ready = asc_load_dev(kWorkspace.dispatch_expert_inbox_ready.get_ptr(buffer, src_rank_idx));
@@ -2646,8 +2665,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
                     asc_sync_data_barrier(DSB_DDR);
                     const uint32_t total_rows = asc_load_dev(&source->rows);
-                    const uint32_t rows = min(total_rows - state.pack_row, layout::kDispatchExpertChunkRows);
-                    if (rows != 0) {
+                    const uint32_t logical_rows = min(total_rows - state.pack_row, layout::kDispatchExpertChunkRows);
+                    if (logical_rows != 0) {
                         if (prefetch_round) {
                             const uint64_t check_begin = trace.now();
                             // Demand is sticky until retirement, but only blocks
@@ -2659,9 +2678,26 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                 break;
                             }
                         }
+                        uint32_t skipped_rows = 0;
+                        if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
+                            if (expert == 0 and state.pack_row == 0 and total_rows == layout::kDispatchExpertChunkRows) {
+                                const uint64_t trim = asc_load_dev(&kWorkspace.dispatch_epoch.get_ptr(peer_base)->first_packet_trim);
+                                if (trim >> 1 != dispatch_epoch)
+                                    continue;
+                                if ((trim & 1) != 0)
+                                    skipped_rows = layout::kDispatchFirstMteRows;
+                            }
+                        }
+                        const uint32_t rows = logical_rows - skipped_rows;
+                        const uint32_t pack_row = state.pack_row + skipped_rows;
                         const uint64_t offset = state.pack_offset;
                         const uint64_t bytes = layout::dispatch_expert_segment_bytes(kConfig.hidden, kConfig.num_input_sf_pairs, rows);
-                        if (offset + bytes > kWorkspace.dispatch_expert_peer_bytes)
+                        // Leave the first packet's original span reserved. The next packet
+                        // keeps the same receiver address and still starts a contiguous run.
+                        constexpr uint64_t full_chunk_bytes = layout::dispatch_expert_segment_bytes(
+                            kConfig.hidden, kConfig.num_input_sf_pairs, layout::kDispatchExpertChunkRows);
+                        const uint64_t reserved_bytes = skipped_rows == 0 ? bytes : full_chunk_bytes;
+                        if (offset + reserved_bytes > kWorkspace.dispatch_expert_peer_bytes)
                             trap();
                         const uint32_t ordinal = layout::dispatch_expert_chunk_ordinal(expert, state.pack_row);
                         const uint64_t stamp = (dispatch_epoch << expert_stamp_bits) | ordinal;
@@ -2672,13 +2708,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         const uint64_t pack_begin = kTrace and prefetch_round ? trace.now() : 0;
                         if constexpr (kCanPackTwoRows) {
                             if (rows > 1)
-                                pack_dispatch_expert_rows<kWorkspace, true>(buffer, num_tokens, peer, expert, state.pack_row,
+                                pack_dispatch_expert_rows<kWorkspace, true>(buffer, num_tokens, peer, expert, pack_row,
                                     rows, offset, stamp, ub_pull_token, ub_pull_sf, trace);
                             else
-                                pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, state.pack_row,
+                                pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, pack_row,
                                     rows, offset, stamp, priority_pack_token, priority_pack_sf, trace);
                         } else {
-                            pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, state.pack_row,
+                            pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, pack_row,
                                 rows, offset, stamp, priority_pack_token, priority_pack_sf, trace);
                         }
                         const uint64_t ready_begin = trace.now();
@@ -2690,9 +2726,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         state.pending_bytes += bytes;
                         state.pending_last = ordinal;
                         ++state.pending_chunks;
-                        state.pack_offset += bytes;
-                        state.pack_row += rows;
+                        state.pack_offset += reserved_bytes;
+                        state.pack_row += logical_rows;
                         trace.end(PhaseEvent::DispatchExpertChunkReady, ready_begin, ordinal, peer, rows, offset);
+                        if constexpr (kTrace and layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
+                            if (skipped_rows != 0)
+                                trace.end(PhaseEvent::DispatchFirstExpertTrim, ready_begin, ordinal, peer, skipped_rows, reserved_bytes);
+                        }
                         if constexpr (kTrace) {
                             if (prefetch_round)
                                 trace.end(PhaseEvent::DispatchPackAfterPull, pack_begin, prev_pull_blk, peer,

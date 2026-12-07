@@ -245,6 +245,12 @@ struct Weights {
     LinearWeights shared_l2;
 };
 
+struct DispatchEpochState {
+    uint64_t epoch;
+    // Epoch and destination eligibility are published together after receiving expert 0 counts.
+    uint64_t first_packet_trim;
+};
+
 struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, reserved;
 };
@@ -313,7 +319,7 @@ public:
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
-    Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
+    Buffer<DispatchEpochState, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
@@ -532,5 +538,14 @@ public:
         dispatch_urma_prioritize_epilogue(dispatch_urma_prioritize_epilogue),
         dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts) {}
 };
+
+constexpr uint32_t kDispatchTrimRanks = 64;
+constexpr uint32_t kDispatchFirstMteRows = BLOCK_M / kDispatchTrimRanks;
+static_assert(kDispatchFirstMteRows == 4);
+
+template <const auto& kWorkspace, bool kLowLatency>
+constexpr bool kTrimFirstDispatchPacket = kLowLatency and kWorkspace.dispatch_urma_first_block_mte and
+    kWorkspace.dispatch_urma_expert_segments and kWorkspace.dispatch_urma_prioritize_epilogue and
+    kWorkspace.config.num_ranks == kDispatchTrimRanks and kDispatchExpertChunkRows == 16;
 
 } // namespace deep_gemm::ep64_dispatch::layout
