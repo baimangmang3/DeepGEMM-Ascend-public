@@ -62,7 +62,7 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
-            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
+            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/false};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
