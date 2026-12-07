@@ -1275,8 +1275,6 @@ __aicore__ inline void pack_dispatch_expert_rows(
         uint32_t slot = 0;
         if constexpr (kTwoRowPack) {
             slot = (row / kPackRows) % kDispatchPackSlots;
-            if (row >= kDispatchPackSlots * kPackRows)
-                wait<PIPE_MTE3, PIPE_MTE2>(pack_empty, slot);
         }
         const uint32_t ub_row = slot * kPackRows;
         for (uint32_t i = 0; i < group_rows; ++i) {
@@ -1298,10 +1296,10 @@ __aicore__ inline void pack_dispatch_expert_rows(
                           group_rows, config.hidden, config.hidden, kWriteThroughShare);
             copy_ub_to_gm(sf + uint64_t{row} * config.num_input_sf_pairs, ub_scale[ub_row],
                           group_rows, config.num_input_sf_pairs, config.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-            // The next group can load into the other slot. Only publish
-            // a slot-empty event if this loop will reuse that slot.
-            if (row + kDispatchPackSlots * kPackRows < rows)
-                notify<PIPE_MTE3, PIPE_MTE2>(pack_empty, slot);
+            // Keep the same two-row groups and scratch layout, but serialize
+            // the next read behind this write for the comparison.
+            notify<PIPE_MTE3, PIPE_MTE2>(pack_empty, slot);
+            wait<PIPE_MTE3, PIPE_MTE2>(pack_empty, slot);
         } else {
             copy_ub_to_gm(x + uint64_t{row} * config.hidden, ub_token.ptr(),
                           1, config.hidden, config.hidden, kWriteThroughShare);
