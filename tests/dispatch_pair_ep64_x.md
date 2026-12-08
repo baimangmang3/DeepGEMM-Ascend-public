@@ -1,12 +1,12 @@
-# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v4 JSON
+# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v8 JSON
 
 一套 8 节点 × 8 卡，同一个 EP64 session 依次跑 **balanced：BS32、64、96、128、256、512、1024**，最后追加 **BS1024 skew** 检查双行命中。均为每 rank BS、Flash (H5120 / I2304 / E384 / TopK6)、1 个 FP8 共享专家、`low_latency=True`。**不跑官方组，不跑 BS4096，不跑 Golden**。
 
-每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v4 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
+每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v8 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
 
 ## 1. 协调容器：提前 build 一次（不跑 NPU）
 
-在推送的 `codex/deepgemm-ascend-dispatch-pair-timer` checkout 根下执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v4 的 buffer 长度编进了 host 扩展，不能照搬 v3 wheel 或只替换头文件。
+在当前 checkout 根目录执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v8 的 buffer 长度编进了 host 扩展，需要重新编译匹配的 wheel。
 
 ```bash
 set -eo pipefail
@@ -21,7 +21,7 @@ ART="$SHARE/artifacts-timer/dispatch-pair-$(git rev-parse --short=12 HEAD)"
 bash scripts/build_dispatch_pair_ep64_x.sh "$BUILD_PY" "$ART" "$DONOR"
 ```
 
-如果同一提交已成功构建，复用该 `ART`。若 `ab5cfd5` 的候选 wheel 已成功构建，也可直接把 `ART` 指向那个产物目录；`prepare` 会核对提交间仅 runner/文档变更、wheel 回执与 v4 头文件，不需要为了改矩阵重编。它不会改 checkout，也不会给 8 台分别 pip install。首轮各节点只解包一次到本地，8 个 rank 共享本节点的 JIT 缓存。旧 `RUN` 封存的是旧矩阵，换新目录 `prepare`，不要复用旧 `RUN`。
+如果同一提交已成功构建，复用该 `ART`。`prepare` 会核对源码和 wheel 回执。它不会改 checkout，也不会给 8 台分别 pip install。首轮各节点只解包一次到本地，8 个 rank 共享本节点的 JIT 缓存。旧 `RUN` 封存的是旧矩阵，换新目录 `prepare`，不要复用旧 `RUN`。
 
 ## 2. 协调容器：封存本轮参数（不跑 NPU）
 
@@ -39,7 +39,7 @@ printf '%s\n' "$RUN"
 
 ## 3. 拿到独占：8 台容器各调用一次
 
-通过已有 fanout 入口并行执行，不套 torchrun、不再单跑冒烟、不人工分成三个 job。同一个 `RUN`，`NODE` 分别为 0..7；保留现有节点接入和资源独占。timer buffer 额外约 217 MiB/卡。
+通过已有 fanout 入口并行执行，不套 torchrun、不再单跑冒烟、不人工分成三个 job。同一个 `RUN`，`NODE` 分别为 0..7；保留现有节点接入和资源独占。timer buffer 额外约 225 MiB/卡。
 
 ```bash
 set -eo pipefail
