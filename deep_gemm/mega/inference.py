@@ -224,7 +224,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
-    to record a pipeline trace. Keep it alive until stream completion.
+    to record a pipeline trace. Call `reset_timer(timer)` before each capture;
+    do not zero/clone its address-bound descriptor. Keep it alive until stream completion.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
