@@ -1,15 +1,15 @@
 import torch
 import gc
-import deep_gemm
+import deep_gemm_pod as deep_gemm
 import random
 from dataclasses import replace
-from deep_gemm.testing.bench import bench_msprof
+from deep_gemm_pod.testing.bench import bench_msprof
 from utils import assert_equal, assert_stochastic_bf16_matches_fp32, assert_stochastic_fp8_matches_fp32, count_bytes, print_perf
 from utils import assert_direct_output_matches_fp32_accumulation
 from generators import major_opt, enumerate_gemm_tests, iter_psum_slice, GemmType, Major, GemmTestDesc
 from generators import enumerate_syrk_tests
-from deep_gemm.testing.disable_fallback import disable_cpu_fallback
-from deep_gemm.testing.par_compile import par_compile
+from deep_gemm_pod.testing.disable_fallback import disable_cpu_fallback
+from deep_gemm_pod.testing.par_compile import par_compile
 from functools import partial
 from itertools import product
 

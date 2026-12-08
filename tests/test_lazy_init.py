@@ -4,7 +4,7 @@ import os
 import torch
 import torch.multiprocessing as mp
 import torch_npu
-import deep_gemm
+import deep_gemm_pod as deep_gemm
 
 
 def main(local_rank: int):

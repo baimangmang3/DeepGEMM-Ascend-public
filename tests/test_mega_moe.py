@@ -11,12 +11,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing
 
-import deep_gemm
-from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
-from deep_gemm.mega.timer import allocate_timer, export_trace
-from deep_gemm.mega.clock_align import ClockAlign
-from deep_gemm.testing import bench_msprof
-from deep_gemm.testing.envs import dist_print, init_dist
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.mega.pod_union_policy import select_pod_union_flash_policy
+from deep_gemm_pod.mega.timer import allocate_timer, export_trace
+from deep_gemm_pod.mega.clock_align import ClockAlign
+from deep_gemm_pod.testing import bench_msprof
+from deep_gemm_pod.testing.envs import dist_print, init_dist
 from utils import calc_diff
 
 

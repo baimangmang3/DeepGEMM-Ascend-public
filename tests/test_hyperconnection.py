@@ -4,10 +4,10 @@ from functools import partial
 
 import torch
 
-import deep_gemm
-from deep_gemm.testing.bench import bench_msprof
-from deep_gemm.testing.disable_fallback import disable_cpu_fallback
-from deep_gemm.testing.par_compile import par_compile
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.testing.bench import bench_msprof
+from deep_gemm_pod.testing.disable_fallback import disable_cpu_fallback
+from deep_gemm_pod.testing.par_compile import par_compile
 from utils import calc_diff, count_bytes, print_perf
 
 

@@ -1,12 +1,12 @@
-# DeepGEMM Ascend
+# DeepGEMM Ascend POD
 
-DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
+DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. This branch installs as `deep_gemm_pod` and can be loaded alongside upstream `deep_gemm`.
 
 DeepGEMM Ascend provides a lightweight abstraction over the Ascend MAD (matrix multiply-add) primitives, hiding much of the complexity associated with fractal layouts, alignment constraints, address calculations, and verbose low-level parameters. This enables GEMM kernels to remain both concise and efficient. DeepGEMM Ascend makes extensive use of Ascend-specific optimization techniques, such as sparse data loading and coroutine-based pipelining, to approach the performance limits of the Ascend hardware. These implementations can also serve as references for extreme performance optimization on the Ascend platform.
 
 Despite its lightweight codebase, DeepGEMM Ascend can achieve peak hardware performance across a wide range of matrix shapes.
 
-DeepGEMM Ascend 是华为昇腾平台上的 DeepGEMM 实现。它完全兼容 DeepGEMM 的 API，支持 BF16、FP8、FP4 GEMM、MQA logits 和 MegaMoE 算子。DeepGEMM Ascend 和 DeepGEMM 使用相同的包名，用户只需安装当前包，即可沿用其他平台上 DeepGEMM 的 API 和开发流程。
+DeepGEMM Ascend 是华为昇腾平台上的 DeepGEMM 实现。它完全兼容 DeepGEMM 的 API，支持 BF16、FP8、FP4 GEMM、MQA logits 和 MegaMoE 算子。本分支使用独立包名 `deep_gemm_pod`，可与原仓 `deep_gemm` 同时安装和导入。
 
 DeepGEMM Ascend 对昇腾平台的矩阵乘加原语（MAD）提供了一个轻量的抽象，能够隐藏分形矩阵布局、对齐约束、地址计算、参数转换等细节，让 GEMM kernel 的实现保持简洁高效。DeepGEMM Ascend 广泛采用昇腾平台特有的优化技术，包括稀疏数据加载、基于协程的流水线等，以接近硬件的性能极限。这些实现也可以作为昇腾平台极致性能优化的参考。
 
@@ -33,8 +33,8 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 
 ```bash
 # Submodule must be cloned
-git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git
-cd DeepGEMM-Ascend
+git clone --recursive -b develop/deepGemmPod https://github.com/baimangmang3/DeepGEMM-Ascend-public.git
+cd DeepGEMM-Ascend-public
 
 # Link some essential includes and build the C++ extension
 cat develop.sh
@@ -46,6 +46,28 @@ cat develop.sh
 ```bash
 pip install . --no-build-isolation
 ```
+
+### Use POD MegaMoE alongside upstream DeepGEMM
+
+Install the POD wheel in the same Python environment as upstream. From the POD checkout, run
+`python -m pip install --no-build-isolation --no-deps .` when the upstream build and runtime
+dependencies are already installed. In the model, keep the upstream import for ordinary operators.
+In modules dedicated to MegaMoE the only import change is `import deep_gemm_pod as deep_gemm`.
+In modules that mix operators, use separate names:
+
+```python
+import deep_gemm                       # upstream GEMM, attention, etc.
+import deep_gemm_pod as moe             # POD MegaMoE
+
+# Use moe.SymmBuffer, moe.transform_weights_for_mega_moe and moe.fp8_fp4_mega_moe
+# at the existing allocation, weight preparation and forward call sites.
+```
+
+Create the base buffer and its views with the same package on all EP ranks. Ordinary torch
+tensors and the HCCL process group can be shared. Each package owns its native runtime
+settings (for example `set_num_sms`) and JIT cache entries. To configure just POD's JIT
+cache, set `DG_POD_JIT_CACHE_DIR` before import. An explicit `DG_JIT_CACHE_DIR` works
+as a common cache root. POD and upstream use distinct keys even in that directory.
 
 ## Interfaces
 
@@ -62,23 +84,23 @@ and added in the AIV epilogue before the output cast.
 The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`:
 
 ```python
-deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
+deep_gemm_pod.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
 ### Utilities
 
 The library provides some utility functions besides the above kernels:
 
-- `deep_gemm.set_num_sms` / `get_num_sms`: set/get the number of AI cores the kernels may use
-- `deep_gemm.set_npu_arch` / `get_npu_arch`: override/query the `dav-*` NPU architecture used for JIT compilation, `0` queries the device
-- `deep_gemm.set_mk_alignment_for_contiguous_layout` / `get_mk_alignment_for_contiguous_layout`: set/get the group-level M/K alignment for contiguous layout
-- `deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout`: get the theoretical minimum M/K alignment
-- `deep_gemm.use_deterministic_algorithms` / `get_deterministic_algorithms`: enable/disable deterministic algorithms
-- `deep_gemm.transform_sf_into_required_layout`: transform scaling factors into the required layout
-- `deep_gemm.transform_k_grouped_sf_into_required_layout`: transform K-grouped scaling factors into the required layout
-- `deep_gemm.get_paged_mqa_logits_metadata`: build the scheduling metadata for the paged MQA kernels
-- `deep_gemm.aclnn_fp8_fp4_gemm_{nt, nn, tn, tt}` and `deep_gemm.aclnn_bf16_gemm_{nt, nn, tn, tt}`: ACLNN reference GEMMs used to cross-check the kernels in tests
-- `deep_gemm.batched_syrk` and `deep_gemm.batched_symm`: ACLNN wrappers computing `D = A @ A.mT` and `D = A @ B` (symmetric `A`), respectively; support 2D and batched 3D tensors.
+- `deep_gemm_pod.set_num_sms` / `get_num_sms`: set/get the number of AI cores the kernels may use
+- `deep_gemm_pod.set_npu_arch` / `get_npu_arch`: override/query the `dav-*` NPU architecture used for JIT compilation, `0` queries the device
+- `deep_gemm_pod.set_mk_alignment_for_contiguous_layout` / `get_mk_alignment_for_contiguous_layout`: set/get the group-level M/K alignment for contiguous layout
+- `deep_gemm_pod.get_theoretical_mk_alignment_for_contiguous_layout`: get the theoretical minimum M/K alignment
+- `deep_gemm_pod.use_deterministic_algorithms` / `get_deterministic_algorithms`: enable/disable deterministic algorithms
+- `deep_gemm_pod.transform_sf_into_required_layout`: transform scaling factors into the required layout
+- `deep_gemm_pod.transform_k_grouped_sf_into_required_layout`: transform K-grouped scaling factors into the required layout
+- `deep_gemm_pod.get_paged_mqa_logits_metadata`: build the scheduling metadata for the paged MQA kernels
+- `deep_gemm_pod.aclnn_fp8_fp4_gemm_{nt, nn, tn, tt}` and `deep_gemm_pod.aclnn_bf16_gemm_{nt, nn, tn, tt}`: ACLNN reference GEMMs used to cross-check the kernels in tests
+- `deep_gemm_pod.batched_syrk` and `deep_gemm_pod.batched_symm`: ACLNN wrappers computing `D = A @ A.mT` and `D = A @ B` (symmetric `A`), respectively; support 2D and batched 3D tensors.
 
 ### Environment Variables
 
@@ -250,10 +272,10 @@ python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 4096 --timer-dir "$TRA
 自己的脚本可以直接传 `timer=`：
 
 ```python
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm_pod.mega.timer import allocate_timer, export_trace
 
 timer = allocate_timer(y.device)
-deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
+deep_gemm_pod.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 

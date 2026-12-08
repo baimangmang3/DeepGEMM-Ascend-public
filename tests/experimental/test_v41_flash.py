@@ -6,9 +6,9 @@ from functools import partial
 import torch
 import torch_npu  # noqa: F401
 
-import deep_gemm
-from deep_gemm.testing import bench_msprof
-from deep_gemm.testing.par_compile import par_compile
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.testing import bench_msprof
+from deep_gemm_pod.testing.par_compile import par_compile
 
 
 QKV_SHAPES = (

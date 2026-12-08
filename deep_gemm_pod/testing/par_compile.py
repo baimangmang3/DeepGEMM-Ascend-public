@@ -5,7 +5,7 @@ import torch
 
 @contextmanager
 def dry_run():
-    from deep_gemm._C import set_dry_run
+    from .._C import set_dry_run
     set_dry_run(True)
     try:
         yield

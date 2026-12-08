@@ -76,8 +76,8 @@ def prepare_code(args, output):
     with ThreadPoolExecutor(max_workers=len(args.hosts)) as pool:
         states = dict(pool.map(sync, args.hosts[1:]))
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
-        check_import = ('import pathlib, deep_gemm; '
-                        'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
+        check_import = ('import pathlib, deep_gemm_pod; '
+                        'assert pathlib.Path(deep_gemm_pod._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm_pod"')
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
         if args.env_file:
@@ -131,7 +131,7 @@ def launch(args, output, code):
             if args.env_file:
                 setup.append(f'source {shlex.quote(args.env_file)}')
             setup += [f'cd {shlex.quote(str(code))}',
-                      'if compgen -G "deep_gemm/_C*.so" >/dev/null; then export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"; fi',
+                      'if compgen -G "deep_gemm_pod/_C*.so" >/dev/null; then export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"; fi',
                       'mkdir -p ' + shlex.quote(str(stage.parent)),
                       'mkdir ' + shlex.quote(str(stage))]
             # Each node has a private process group and a time limit even on SSH loss.

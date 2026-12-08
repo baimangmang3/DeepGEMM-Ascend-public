@@ -17,8 +17,8 @@ dist
 stubs/
 
 # Symlinks to compiled extensions
-deep_gemm/*.so
-deep_gemm/_C.pyi
+deep_gemm_pod/*.so
+deep_gemm_pod/_C.pyi
 extra-info
 export_only_prof_dir
 .vscode/

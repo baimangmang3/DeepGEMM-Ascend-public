@@ -25,7 +25,7 @@ sha256sum urma_combine_link_probe.so
 args=()
 if [[ $mode != graph ]]; then
     # Use the exact v4 source package staged with this probe.
-    ds_include="$PWD/deep_gemm/include"
+    ds_include="$PWD/deep_gemm_pod/include"
     test -f "$ds_include/deep_gemm/ascend.hpp"
     device_source=urma_combine_litmus.asc
     host_flags=()

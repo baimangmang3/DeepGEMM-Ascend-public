@@ -336,7 +336,7 @@ def bench_msprof(
     barrier_comm_profiling &= int(os.environ.get('EP_DISABLE_BARRIER_PROFILING', 0)) == 0
 
     import torch
-    from deep_gemm._C import npu_sleep
+    from .._C import npu_sleep
 
     npu_sleep(0) # warmup npu sleep
     for _ in range(num_warmups):
@@ -913,7 +913,7 @@ class _Session:
 
     def profile(self, fn, suppress_output):
         import torch
-        from deep_gemm._C import npu_sleep
+        from .._C import npu_sleep
 
         with self._lock:
             dummy = torch.empty(1, dtype=torch.int32, device='npu')
@@ -992,7 +992,7 @@ def _profile_persistent(fn, suppress_output):
     global _session
 
     import torch
-    from deep_gemm._C import npu_sleep
+    from .._C import npu_sleep
 
     device = torch.npu.current_device()
     with _session_lock:

@@ -33,7 +33,7 @@ TORCH_NPU_DIR = os.path.dirname(torch_npu.__file__)
 
 # Compiler flags
 cxx_flags = [
-    '-std=c++20', '-O3', '-g1', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
+    '-fvisibility=hidden', '-std=c++20', '-O3', '-g1', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
     f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}'
 ]
 
@@ -45,7 +45,7 @@ build_include_dirs = [
     f'{TORCH_NPU_DIR}/include',
     f'{TORCH_NPU_DIR}/include/third_party/acl/inc',
 
-    os.path.join(current_dir, 'deep_gemm/include'),
+    os.path.join(current_dir, 'deep_gemm_pod/include'),
     os.path.join(current_dir, 'third-party/deep-jit/include'),
     os.path.join(current_dir, 'third-party/magic_enum/include'),
 ]
@@ -57,7 +57,7 @@ build_library_dirs = [
 
 
 def get_package_version():
-    with open(Path(current_dir) / 'deep_gemm' / '__init__.py', 'r') as f:
+    with open(Path(current_dir) / 'deep_gemm_pod' / '__init__.py', 'r') as f:
         version_match = re.search(r'^__version__\s*=\s*(.*)$', f.read(), re.MULTILINE)
     public_version = ast.literal_eval(version_match.group(1))
 
@@ -82,9 +82,9 @@ def get_ext_modules():
     if DG_SKIP_BUILD:
         return []
 
-    return [CppExtension(name='deep_gemm._C',
+    return [CppExtension(name='deep_gemm_pod._C',
                          sources=sources,
-                         depends=['deep_gemm/include/deep_gemm/mega_moe_timer.hpp'],
+                         depends=['deep_gemm_pod/include/deep_gemm/mega_moe_timer.hpp'],
                          include_dirs=build_include_dirs,
                          libraries=build_libraries,
                          library_dirs=build_library_dirs,
@@ -108,7 +108,7 @@ class CustomBuildPy(build_py):
 
     def prepare_agent_files(self):
         # Copy csrc and docs into the wheel for agent-side error lookup
-        package_dir = os.path.join(self.build_lib, 'deep_gemm')
+        package_dir = os.path.join(self.build_lib, 'deep_gemm_pod')
         for name in (
             'csrc',
         ):
@@ -121,7 +121,7 @@ class CustomBuildPy(build_py):
 
         generate_pyi_file(name='_C', root='./csrc/apis', output_dir='./stubs')
         pyi_source = os.path.join(current_dir, 'stubs', '_C.pyi')
-        pyi_target = os.path.join(self.build_lib, 'deep_gemm', '_C.pyi')
+        pyi_target = os.path.join(self.build_lib, 'deep_gemm_pod', '_C.pyi')
 
         if os.path.exists(pyi_source):
             print(f"Copying .pyi file from {pyi_source} to {pyi_target}")
@@ -134,9 +134,10 @@ class CustomBuildPy(build_py):
         code = '# Pre-installed environment variables\n'
         code += 'persistent_envs = dict()\n'
         for name in persistent_env_names:
-            code += f"persistent_envs['{name}'] = '{os.environ[name]}'\n" if name in os.environ else ''
+            if name in os.environ:
+                code += f'persistent_envs[{name!r}] = {os.environ[name]!r}\n'
 
-        envs_dir = os.path.join(self.build_lib, 'deep_gemm')
+        envs_dir = os.path.join(self.build_lib, 'deep_gemm_pod')
         os.makedirs(envs_dir, exist_ok=True)
         with open(os.path.join(envs_dir, 'envs.py'), 'w') as f:
             f.write(code)
@@ -145,17 +146,19 @@ class CustomBuildPy(build_py):
 if __name__ == '__main__':
     # noinspection PyTypeChecker
     setuptools.setup(
-        name='deep_gemm',
+        name='deep_gemm_pod',
         version=get_package_version(),
-        packages=find_packages('.'),
+        packages=find_packages(include=['deep_gemm_pod', 'deep_gemm_pod.*']),
         install_requires=['tilelang'],
         package_data={
-            'deep_gemm': [
+            'deep_gemm_pod': [
                 'include/**/*',
             ]
         },
         ext_modules=get_ext_modules(),
         zip_safe=False,
+        # Switching from upstream can leave its package in the default build/lib tree.
+        options={'build': {'build_base': 'build/pod'}},
         cmdclass={
             'build_py': CustomBuildPy,
             'build_ext': BuildExtension,

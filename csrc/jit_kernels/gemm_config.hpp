@@ -8,7 +8,7 @@
 
 #include "../utils/dtype.hpp"
 #include "../utils/format.hpp"
-#include "../../deep_gemm/include/deep_gemm/common.hpp"  // Major, host L2 cache types, capacities
+#include <deep_gemm/common.hpp>  // Major, host L2 cache types, capacities
 #include "epilogue_class.hpp"
 
 namespace deep_gemm {

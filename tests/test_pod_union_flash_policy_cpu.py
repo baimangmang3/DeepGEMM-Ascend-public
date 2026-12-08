@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 TEST_DIR = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location(
-    'pod_union_policy', TEST_DIR.parent / 'deep_gemm/mega/pod_union_policy.py')
+    'pod_union_policy', TEST_DIR.parent / 'deep_gemm_pod/mega/pod_union_policy.py')
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 

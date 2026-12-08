@@ -8,7 +8,8 @@
 #include <deep_gemm/common.hpp>
 #include <deep_jit/utils/exception.hpp>
 
-namespace deep_gemm {
+// These host types are registered with pybind11 alongside upstream epilogues.
+namespace deep_gemm::inline pod {
 
 // Select the device operator, carry its runtime state, and validate the output.
 class EpilogueClass {
@@ -141,4 +142,4 @@ static std::shared_ptr<EpilogueClass> resolve_epilogue_class(
     return resolved;
 }
 
-} // namespace deep_gemm
+} // namespace deep_gemm::pod

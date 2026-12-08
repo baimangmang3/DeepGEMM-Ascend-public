@@ -23,7 +23,7 @@ abi=$("$python" -c 'import os, platform, sysconfig, torch, torch_npu
 print(sysconfig.get_config_var("SOABI"), platform.machine(), torch.__version__, torch_npu.__version__,
       torch.compiled_with_cxx11_abi(), os.getenv("ASCEND_HOME_PATH"), os.getenv("ASCEND_TOOLKIT_HOME"),
       os.getenv("CC"), os.getenv("CXX"), os.getenv("CXXFLAGS"), os.getenv("CPATH"))')
-native=$( { echo "$abi"; git rev-parse "$revision:csrc" "$revision:deep_gemm/include" "$revision:setup.py" \
+native=$( { echo "$abi"; git rev-parse "$revision:csrc" "$revision:deep_gemm_pod/include" "$revision:setup.py" \
     "$revision:scripts/generate_pyi.py" "$revision:third-party/deep-jit" "$revision:third-party/magic_enum"; } | sha256sum | cut -c1-64 )
 snapshot="$cache/$revision-$native"
 if [[ -f "$snapshot.tar.gz" && -d "$snapshot" ]]; then
@@ -36,7 +36,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/src"
 git archive "$revision" | tar -x -C "$tmp/src"
 ext=$("$python" -c 'import sysconfig; print("_C" + sysconfig.get_config_var("EXT_SUFFIX"))')
-lib="$cache/native-$native/deep_gemm/$ext"
+lib="$cache/native-$native/deep_gemm_pod/$ext"
 if [[ ! -f "$lib" ]]; then
     for dep in third-party/deep-jit third-party/magic_enum; do
         pin=$(git rev-parse "$revision:$dep")
@@ -50,12 +50,12 @@ if [[ ! -f "$lib" ]]; then
     done
     (cd "$tmp/src" && PYTHONDONTWRITEBYTECODE=1 DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$python" setup.py build_ext \
         --build-temp "$tmp/obj" --build-lib "$tmp/lib")
-    test -s "$tmp/lib/deep_gemm/$ext"
+    test -s "$tmp/lib/deep_gemm_pod/$ext"
     mv -T "$tmp/lib" "$cache/native-$native"
     # Submodule headers are build inputs for _C. Workers only need the packaged extension.
     rm -rf -- "$tmp/src/third-party/deep-jit/include" "$tmp/src/third-party/magic_enum/include"
 fi
-cp "$lib" "$tmp/src/deep_gemm/$ext"
+cp "$lib" "$tmp/src/deep_gemm_pod/$ext"
 tar -czf "$tmp/source.tar.gz" -C "$tmp/src" .
 if [[ ! -d "$snapshot" ]]; then mv -T "$tmp/src" "$snapshot"; fi
 mv -T "$tmp/source.tar.gz" "$snapshot.tar.gz"

@@ -73,9 +73,9 @@ def checked_wheel(tests, wheel):
                      *(f":(exclude){name}" for name in runner_files)]).returncode == 0,
              "The wheel came from different build/kernel sources; rebuild the current candidate")
     with ZipFile(wheel) as archive:
-        members = {f"deep_gemm/{name}": sha(tests.parent / "deep_gemm" / name) for name in SOURCE_PATHS}
+        members = {f"deep_gemm_pod/{name}": sha(tests.parent / "deep_gemm_pod" / name) for name in SOURCE_PATHS}
         native, = [name for name in archive.namelist()
-                   if name.startswith("deep_gemm/_C.") and name.endswith(".so")]
+                   if name.startswith("deep_gemm_pod/_C.") and name.endswith(".so")]
         for path, expected in members.items():
             need(hashlib.sha256(archive.read(path)).hexdigest() == expected, f"Candidate wheel mismatch: {path}")
         members[native] = hashlib.sha256(archive.read(native)).hexdigest()
@@ -255,12 +255,12 @@ def rank_worker(local_rank, run, package, out):
     import torch
     import torch_npu.profiler as profiler
     import torch.distributed as dist
-    import deep_gemm as ds
-    from deep_gemm.mega.timer import TIMER_PROTOCOL_VERSION, allocate_timer, export_trace
+    import deep_gemm_pod as ds
+    from deep_gemm_pod.mega.timer import TIMER_PROTOCOL_VERSION, allocate_timer, export_trace
     from test_mega_moe import MegaMoECase, init_dist
 
     cfg = read(run / "manifest.json")
-    need(Path(ds.__file__).resolve().parent == package / "deep_gemm" and
+    need(Path(ds.__file__).resolve().parent == package / "deep_gemm_pod" and
          Path(ds._C.__file__).resolve() == package / cfg["native"] and TIMER_PROTOCOL_VERSION == TIMER,
          "Worker did not load the pinned v8 candidate package")
     torch.set_num_threads(1)

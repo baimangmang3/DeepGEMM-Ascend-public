@@ -8,7 +8,7 @@ import unittest
 from tempfile import TemporaryDirectory
 
 
-TIMER_MODULE = Path(__file__).resolve().parents[1] / 'deep_gemm' / 'mega' / 'timer.py'
+TIMER_MODULE = Path(__file__).resolve().parents[1] / 'deep_gemm_pod' / 'mega' / 'timer.py'
 spec = importlib.util.spec_from_file_location('megamoe_timer', TIMER_MODULE)
 timer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(timer)
