@@ -20,6 +20,7 @@ class TokenWriter {
     static constexpr AscendC::UrmaWqeEntry kWindowReadyConfig{6U, 0U, 0U, 1U, 0U};
 
     static constexpr AscendC::UrmaWqeEntry kDirectDataConfig{5U, 0U, 0U, 0U, 0U};
+    static constexpr AscendC::UrmaWqeEntry kDirectReadyConfig{6U, 1U, 0U, 1U, 0U};
 
     struct DirectQueue {
         __gm__ AscendC::ChannelEntity* entity;
@@ -294,7 +295,7 @@ public:
         auto status = post_window_write<kDirectDataConfig, false>(channel, remote.addr + packet_dst + map_header_bytes,
             routes, route_bytes);
         if (status == 0)
-            status = post_window_write<kWindowReadyConfig>(channel, remote.addr + ready_dst, ready_src, sizeof(uint64_t));
+            status = post_window_write<kDirectReadyConfig>(channel, remote.addr + ready_dst, ready_src, sizeof(uint64_t));
         return status == 0 ? static_cast<int32_t>(rows) : -1;
     }
 
