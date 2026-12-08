@@ -1218,19 +1218,13 @@ struct DispatchSendSlot {
 
 struct PriorityDispatchPeer {
     uint64_t channel = 0;
-    uint64_t pack_offset = 0;
+    uint64_t inbox_offset = 0;
     uint64_t submitted_bytes = 0;
-    uint64_t pending_offset = 0;
-    uint64_t pending_bytes = 0;
-    uint64_t pending_ready_offset = 0;
     uint32_t rank = 0;
-    uint32_t pack_expert = 0;
-    uint32_t pack_row = 0;
+    uint32_t local_expert = 0;
+    uint32_t source_row = 0;
     uint32_t first_mte_rows_sent = 0;
     uint32_t submitted_batches = 0;
-    uint32_t pending_first = 0;
-    uint32_t pending_last = 0;
-    uint32_t pending_chunks = 0;
 };
 
 template <const auto& kWorkspace>
@@ -1384,36 +1378,6 @@ __aicore__ inline uint32_t pack_dispatch_expert_segment(
     }
     offset += span;
     return rows;
-}
-
-template <const auto& kWorkspace, bool kTrace>
-__aicore__ inline void post_priority_dispatch_chunks(urma::TokenWriter& writer, __gm__ uint8_t* buffer,
-        uint32_t rank_idx, PriorityDispatchPeer& state, PhaseTrace<kTrace>& trace) {
-    if (state.pending_chunks == 0)
-        return;
-    const uint64_t peer_offset = uint64_t{state.rank} * kWorkspace.dispatch_expert_peer_bytes;
-    const uint64_t dst = kWorkspace.dispatch_expert_inbox.offset +
-        uint64_t{rank_idx} * kWorkspace.dispatch_expert_peer_bytes + state.pending_offset;
-    const uint64_t ready_dst = kWorkspace.dispatch_expert_inbox_ready.offset + uint64_t{rank_idx} * kL2SectorBytes;
-    const auto payload = kWorkspace.dispatch_expert_send.get_ptr(buffer, peer_offset + state.pending_offset);
-    const auto ready = reinterpret_cast<__gm__ const uint64_t*>(
-        kWorkspace.dispatch_expert_send.get_ptr(buffer, peer_offset + state.pending_ready_offset));
-    const uint64_t post_begin = trace.now();
-    const int32_t status = writer.post_contiguous_batch(state.channel, dst, ready_dst, payload, state.pending_bytes, ready);
-    if (status != 0) {
-        __asc_aicore::printf("MegaMoE Dispatch chunk WRITE failed: rank=%u peer=%u first=%u last=%u status=%d\n",
-                              rank_idx, state.rank, state.pending_first, state.pending_last, status);
-        trap();
-    }
-    ++state.submitted_batches;
-    if constexpr (kTrace) {
-        const uint64_t bytes = state.pending_bytes + sizeof(uint64_t);
-        state.submitted_bytes += bytes;
-        trace.end(PhaseEvent::DispatchExpertChunkPost, post_begin, state.pending_first, state.rank,
-                  bytes, (uint64_t{state.pending_chunks} << 32) | state.pending_last);
-    }
-    state.pending_chunks = 0;
-    state.pending_bytes = 0;
 }
 
 template <const auto& kWorkspace, bool kTrace, typename Pull>
@@ -2223,13 +2187,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             __gm__ const uint64_t* ready_src = nullptr;
             if constexpr (kWorkspace.dispatch_urma_window > 0) {
                 window_channel = asc_load_dev(sym_buffer.dispatch_batched_write_channels + core_idx);
-                if constexpr (kWorkspace.dispatch_urma_reclaim_batches or kWorkspace.dispatch_urma_post_only) {
-                    // Chunk producers keep their GM bytes until the tail.
-                    // The transport can reclaim CQ entries under SQ pressure.
-                    constexpr uint32_t max_pending = kWorkspace.dispatch_urma_post_only and not kWorkspace.dispatch_urma_prioritize_epilogue
+                if constexpr (not kWorkspace.dispatch_urma_prioritize_epilogue and
+                        (kWorkspace.dispatch_urma_reclaim_batches or kWorkspace.dispatch_urma_post_only)) {
+                    constexpr uint32_t max_pending = kWorkspace.dispatch_urma_post_only
                         ? (kWorkspace.dispatch_urma_expert_segments ? experts_per_rank :
                             layout::kDispatchBatchWorkers * (kWorkspace.dispatch_urma_first_block ? 2 : 1))
-                        : (kWorkspace.dispatch_urma_prioritize_epilogue ? 1 : 2);
+                        : 2;
                     if (not peer_writer.can_track_pending_batches(window_channel, max_pending)) {
                         __asc_aicore::printf("MegaMoE Dispatch cannot track batches: rank=%u peer=%u\n", rank_idx, peer);
                         trap();
@@ -2259,8 +2222,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     state.rank = peer_slot < rank_idx ? peer_slot : peer_slot + 1;
                     state.channel = i == 0 ? window_channel :
                         asc_load_dev(sym_buffer.dispatch_batched_write_channels + peer_slot);
-                    if (i != 0 and not peer_writer.can_track_pending_batches(state.channel, 1)) {
-                        __asc_aicore::printf("MegaMoE Dispatch cannot track batches: rank=%u peer=%u\n",
+                    if (not peer_writer.can_post_direct(state.channel)) {
+                        __asc_aicore::printf("MegaMoE Dispatch cannot post direct batches: rank=%u peer=%u\n",
                                              rank_idx, state.rank);
                         trap();
                     }
@@ -2645,9 +2608,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         advance_epilogue(not kLowLatency);
 
         const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
-        const bool packing_finished = pending_priority_peers == 0;
+        const bool sending_finished = pending_priority_peers == 0;
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
-            (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks and packing_finished)
+            (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks and sending_finished)
             return true;
 
         // Advance pull and push independently of epilogue readiness
@@ -2660,11 +2623,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const bool pull_progressed = pull.pool_block_idx != prev_pull_blk or pull.m_idx_in_block != prev_pull_m;
 
         const bool prefetch_round = kWorkspace.dispatch_urma_prioritize_epilogue and pull_round.complete and pull_round.rows != 0;
-        const bool pack_eligible = not packing_finished and not epilogue_progressed and
+        const bool send_eligible = not sending_finished and not epilogue_progressed and
             (not pull_progressed or prefetch_round);
-        bool packing_progressed = false;
+        bool sending_progressed = false;
         if constexpr (kWorkspace.dispatch_urma_pack_after_recv_counts) {
-            if (pack_eligible and not recv_counts_ready) {
+            if (send_eligible and not recv_counts_ready) {
                 constexpr uint32_t prefix_publishers = experts_per_rank < kNumAICores ? experts_per_rank : kNumAICores;
                 if constexpr (kTrace) {
                     if (recv_counts_gate_begin == 0)
@@ -2681,20 +2644,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue) {
-            bool try_pack = pack_eligible and recv_counts_ready;
-            if (try_pack and prefetch_round) {
+            bool try_send = send_eligible and recv_counts_ready;
+            if (try_send and prefetch_round) {
                 // SwiGLU may have become ready while this core was receiving.
                 advance_epilogue(not kLowLatency);
                 epilogue_progressed = epi.num_completed_gemms != prev_epi_done or epi.m_idx_in_block != prev_epi_m;
-                try_pack = not epilogue_progressed;
+                try_send = not epilogue_progressed;
             }
-            if (epilogue_progressed or pull_progressed) {
-                // Do not keep ready packets waiting while this core favors
-                // SwiGLU or the current receive block.
-                for (uint32_t i = 0; i < priority_peer_slots; ++i)
-                    post_priority_dispatch_chunks<kWorkspace>(peer_writer, buffer, rank_idx, priority_peers[i], trace);
-            }
-            if (try_pack) {
+            if (try_send) {
                 for (uint32_t i = 0; i < priority_peer_slots; ++i) {
                     const uint32_t peer_index = (next_priority_peer + i) % priority_peer_slots;
                     const uint32_t peer_bit = 1U << peer_index;
@@ -2702,17 +2659,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         continue;
                     auto& state = priority_peers[peer_index];
                     const uint32_t peer = state.rank;
-                    const uint32_t expert = state.pack_expert;
+                    const uint32_t expert = state.local_expert;
                     const auto source = kWorkspace.dispatch_expert_source.get_ptr(buffer, peer * experts_per_rank + expert);
                     const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
                     // A peer without current routes or a retired inbox gives
                     // the other peer an opportunity to send this turn.
                     if (asc_load_dev(&source->epoch) != dispatch_epoch or
                         asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < dispatch_epoch - 1) {
-                        if (state.pending_chunks != 0) {
-                            post_priority_dispatch_chunks<kWorkspace>(peer_writer, buffer, rank_idx, state, trace);
-                            packing_progressed = true;
-                        }
                         continue;
                     }
 
@@ -2727,11 +2680,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                 state.first_mte_rows_sent, dispatch_epoch, priority_pack_token, priority_pack_sf, trace);
                             ++state.first_mte_rows_sent;
                             next_priority_peer = (peer_index + 1) % priority_peer_slots;
-                            packing_progressed = true;
+                            sending_progressed = true;
                             break;
                         }
                     }
-                    const uint32_t logical_rows = min(total_rows - state.pack_row, layout::kDispatchExpertChunkRows);
+                    const uint32_t logical_rows = min(total_rows - state.source_row, layout::kDispatchExpertChunkRows);
                     if (logical_rows != 0) {
                         if (prefetch_round) {
                             const uint64_t check_begin = trace.now();
@@ -2746,7 +2699,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         }
                         uint32_t skipped_rows = 0;
                         if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
-                            if (expert == 0 and state.pack_row == 0 and total_rows == layout::kDispatchExpertChunkRows) {
+                            if (expert == 0 and state.source_row == 0 and total_rows == layout::kDispatchExpertChunkRows) {
                                 const uint64_t trim = asc_load_dev(&kWorkspace.dispatch_epoch.get_ptr(peer_base)->first_packet_trim);
                                 if (trim >> 1 != dispatch_epoch)
                                     continue;
@@ -2755,8 +2708,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             }
                         }
                         const uint32_t rows = logical_rows - skipped_rows;
-                        const uint32_t pack_row = state.pack_row + skipped_rows;
-                        const uint64_t offset = state.pack_offset;
+                        const uint32_t source_row = state.source_row + skipped_rows;
+                        const uint64_t offset = state.inbox_offset;
                         const uint64_t bytes = layout::dispatch_expert_segment_bytes(kConfig.hidden, kConfig.num_input_sf_pairs, rows);
                         // Leave the first packet's original span reserved. The next packet
                         // keeps the same receiver address and still starts a contiguous run.
@@ -2765,65 +2718,60 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         const uint64_t reserved_bytes = skipped_rows == 0 ? bytes : full_chunk_bytes;
                         if (offset + reserved_bytes > kWorkspace.dispatch_expert_peer_bytes)
                             trap();
-                        const uint32_t ordinal = layout::dispatch_expert_chunk_ordinal(expert, state.pack_row);
+                        const uint32_t ordinal = layout::dispatch_expert_chunk_ordinal(expert, state.source_row);
                         const uint64_t stamp = (dispatch_epoch << expert_stamp_bits) | ordinal;
-                        // Both the source and destination use the same offset
-                        // within their peer regions, so both must be adjacent.
-                        if (state.pending_chunks != 0 and state.pending_offset + state.pending_bytes != offset)
-                            post_priority_dispatch_chunks<kWorkspace>(peer_writer, buffer, rank_idx, state, trace);
-                        const uint64_t pack_begin = kTrace and prefetch_round ? trace.now() : 0;
-                        if constexpr (kCanPackTwoRows) {
-                            if (rows > 1)
-                                pack_dispatch_expert_rows<kWorkspace, true>(buffer, num_tokens, peer, expert, pack_row,
-                                    rows, offset, stamp, ub_pull_token, ub_pull_sf, trace);
-                            else
-                                pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, pack_row,
-                                    rows, offset, stamp, priority_pack_token, priority_pack_sf, trace);
-                        } else {
-                            pack_dispatch_expert_rows<kWorkspace>(buffer, num_tokens, peer, expert, pack_row,
-                                rows, offset, stamp, priority_pack_token, priority_pack_sf, trace);
+                        constexpr uint32_t map_header_bytes = layout::kDispatchMapHeaderWords * sizeof(uint32_t);
+                        const uint64_t map_bytes = layout::merged_dispatch_map_bytes(rows);
+                        const uint64_t dst = kWorkspace.dispatch_expert_inbox.offset +
+                            uint64_t{rank_idx} * kWorkspace.dispatch_expert_peer_bytes + offset;
+                        const uint64_t ready_dst = kWorkspace.dispatch_expert_inbox_ready.offset +
+                            uint64_t{rank_idx} * kL2SectorBytes;
+                        const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(
+                            buffer, uint64_t{peer * experts_per_rank + expert} * kConfig.num_src_slots_per_expert + source_row);
+                        // Only the stamp uses the old registered packet storage.
+                        // Each chunk has its own word until its terminal CQE retires.
+                        const auto ready_src = kWorkspace.dispatch_expert_send.template get_ptr<uint64_t>(
+                            buffer, uint64_t{peer} * kWorkspace.dispatch_expert_peer_bytes + offset);
+                        const uint64_t submit_begin = trace.now();
+                        const int32_t posted = peer_writer.try_post_direct_batch(state.channel, dst, ready_dst, rows,
+                            map_header_bytes, map_bytes, kConfig.hidden, kConfig.num_input_sf_pairs,
+                            kConfig.num_topk, num_tokens, routes,
+                            reinterpret_cast<__gm__ const uint8_t*>(kWorkspace.input.acts.data.get_ptr(buffer)),
+                            kWorkspace.input.acts.sf.get_ptr(buffer), ready_src, stamp);
+                        if (posted < 0) {
+                            __asc_aicore::printf("MegaMoE direct Dispatch WRITE failed: rank=%u peer=%u ordinal=%u status=%d\n",
+                                                  rank_idx, peer, ordinal, posted);
+                            trap();
                         }
-                        const uint64_t ready_begin = trace.now();
-                        if (state.pending_chunks == 0) {
-                            state.pending_offset = offset;
-                            state.pending_first = ordinal;
-                        }
-                        state.pending_ready_offset = offset;
-                        state.pending_bytes += bytes;
-                        state.pending_last = ordinal;
-                        ++state.pending_chunks;
-                        state.pack_offset += reserved_bytes;
-                        state.pack_row += logical_rows;
-                        trace.end(PhaseEvent::DispatchExpertChunkReady, ready_begin, ordinal, peer, rows, offset);
-                        if constexpr (kTrace and layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
-                            if (skipped_rows != 0)
-                                trace.end(PhaseEvent::DispatchFirstExpertTrim, ready_begin, ordinal, peer, skipped_rows, reserved_bytes);
-                        }
+                        if (posted == 0)
+                            continue;
+
+                        ++state.submitted_batches;
                         if constexpr (kTrace) {
-                            if (prefetch_round)
-                                trace.end(PhaseEvent::DispatchPackAfterPull, pack_begin, prev_pull_blk, peer,
-                                          pull_round.rows, (uint64_t{ordinal} << 8) | 4);
+                            const uint64_t data_bytes = uint64_t{rows} *
+                                (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t) + sizeof(uint32_t));
+                            const uint64_t wire_bytes = data_bytes + sizeof(uint64_t);
+                            state.submitted_bytes += wire_bytes;
+                            trace.record(PhaseEvent::DispatchExpertChunkReady, submit_begin, submit_begin, ordinal, peer, rows, offset);
+                            if (skipped_rows != 0)
+                                trace.record(PhaseEvent::DispatchFirstExpertTrim, submit_begin, submit_begin,
+                                             ordinal, peer, skipped_rows, reserved_bytes);
+                            trace.end(PhaseEvent::DispatchExpertChunkPost, submit_begin, ordinal, peer,
+                                      wire_bytes, (uint64_t{1} << 32) | ordinal);
+                            trace.end(PhaseEvent::DispatchDirectBatch, submit_begin, ordinal, peer, rows, rows * 2 + 2);
                         }
+                        state.inbox_offset += reserved_bytes;
+                        state.source_row += logical_rows;
                     }
-                    if (state.pack_row == total_rows) {
-                        ++state.pack_expert;
-                        state.pack_row = 0;
+                    if (state.source_row == total_rows) {
+                        ++state.local_expert;
+                        state.source_row = 0;
                     }
-                    const bool peer_finished = state.pack_expert == experts_per_rank;
-                    // First packet goes out immediately. Later, give one
-                    // successive packing turn a chance to extend the range.
-                    // Missing routes never hold back a packed prefix.
-                    bool can_pack_next = state.pack_row != 0;
-                    if (not can_pack_next and not peer_finished and state.submitted_batches != 0 and state.pending_chunks == 1) {
-                        const auto next = kWorkspace.dispatch_expert_source.get_ptr(buffer, peer * experts_per_rank + state.pack_expert);
-                        can_pack_next = asc_load_dev(&next->epoch) == dispatch_epoch and asc_load_dev(&next->rows) != 0;
-                    }
-                    if (state.submitted_batches == 0 or state.pending_chunks == 2 or not can_pack_next)
-                        post_priority_dispatch_chunks<kWorkspace>(peer_writer, buffer, rank_idx, state, trace);
+                    const bool peer_finished = state.local_expert == experts_per_rank;
                     if (peer_finished)
                         pending_priority_peers &= ~peer_bit;
                     next_priority_peer = (peer_index + 1) % priority_peer_slots;
-                    packing_progressed = true;
+                    sending_progressed = true;
                     break;
                 }
             }
@@ -2834,7 +2782,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm, kTrace>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, trace, rms_weight, 2);
         if constexpr (kLowLatency) {
-            const bool progressed = pull_progressed or epilogue_progressed or packing_progressed or
+            const bool progressed = pull_progressed or epilogue_progressed or sending_progressed or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
             if (not progressed) {
                 comm::backoff();
@@ -2858,7 +2806,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue) {
             for (uint32_t i = 0; i < priority_peer_slots; ++i) {
                 const auto& state = priority_peers[i];
-                drain_dispatch_peer(state.rank, state.channel, state.submitted_batches, state.submitted_bytes);
+                if (state.submitted_batches == 0)
+                    continue;
+                const uint64_t drain_begin = trace.now();
+                comm::wait_until([&]() __aicore__ {
+                    const int32_t status = peer_writer.poll_direct_drain(state.channel);
+                    if (status < 0) {
+                        __asc_aicore::printf("MegaMoE direct Dispatch drain failed: rank=%u peer=%u status=%d\n",
+                                              rank_idx, state.rank, status);
+                        trap();
+                    }
+                    if (status == 0)
+                        comm::backoff();
+                    return status != 0;
+                }, [&]() __aicore__ {
+                    __asc_aicore::printf("MegaMoE direct Dispatch drain timeout: rank=%u peer=%u\n", rank_idx, state.rank);
+                });
+                trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx, state.rank,
+                          state.submitted_batches, state.submitted_bytes);
             }
         } else {
             const uint32_t peer = core_idx < rank_idx ? core_idx : core_idx + 1;

@@ -12,9 +12,20 @@ inline constexpr uint32_t kDispatchWriteWorkspaceBytes = 512;
 class TokenWriter {
     static constexpr uint64_t kWriteLengthLimit = 256ULL * 1024 * 1024;
     static constexpr uint32_t kWritesPerWindowBatch = 4;
+    static constexpr uint32_t kMaxDirectRows = 16;
+    static constexpr uint32_t kDirectControlWrites = 2;
+    static constexpr uint32_t kSdkPollThreshold = 10;
     // UrmaWqeEntry fields are odr, fence, se, cqe, and inlineEn.
     static constexpr AscendC::UrmaWqeEntry kWindowDataConfig{5U, 0U, 0U, 1U, 0U};
     static constexpr AscendC::UrmaWqeEntry kWindowReadyConfig{6U, 0U, 0U, 1U, 0U};
+
+    static constexpr AscendC::UrmaWqeEntry kDirectDataConfig{5U, 0U, 0U, 0U, 0U};
+
+    struct DirectQueue {
+        __gm__ AscendC::ChannelEntity* entity;
+        uint32_t sq_depth, cq_depth, cqe_size;
+        uint64_t cq_addr, cq_doorbell;
+    };
 
     struct RemoteWindow {
         uint64_t addr;
@@ -46,11 +57,83 @@ class TokenWriter {
         return comm_.WriteNbi(channel, reinterpret_cast<__gm__ uint8_t*>(dst), source, bytes);
     }
 
-    template <const AscendC::UrmaWqeEntry& config>
+    template <const AscendC::UrmaWqeEntry& config, bool kCommit = true>
     __aicore__ int32_t post_window_write(uint64_t channel, uint64_t dst, __gm__ const void* src, uint64_t bytes) {
         auto* source = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(src));
-        return comm_.WriteNbi<true, PIPE_S, PIPE_MTE3, config>(channel, reinterpret_cast<__gm__ uint8_t*>(dst),
+        return comm_.WriteNbi<kCommit, PIPE_S, PIPE_MTE3, config>(channel, reinterpret_cast<__gm__ uint8_t*>(dst),
                                                             source, bytes);
+    }
+
+    static __aicore__ uint32_t direct_wqe_count(uint32_t rows) {
+        return rows * 2 + kDirectControlWrites;
+    }
+
+    __aicore__ DirectQueue direct_queue(uint64_t channel) const {
+        if (!initialized_ || channel == 0)
+            return {};
+        auto* entity = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(channel);
+        constexpr auto qp = AscendC::HCOMM_URMA_DEFAULT_QP_IDX;
+        if (entity->sqNum <= qp || entity->cqNum <= qp ||
+            entity->sqContextAddr == nullptr || entity->cqContextAddr == nullptr)
+            return {};
+        const auto sq = entity->sqContextAddr[qp].contextInfo.ubJfs;
+        const auto cq = entity->cqContextAddr[qp].contextInfo.ubJfc;
+        if (sq.sqDepth <= direct_wqe_count(kMaxDirectRows) + kSdkPollThreshold || sq.sqDepth > 0x10000 ||
+            (sq.sqDepth & (sq.sqDepth - 1)) != 0 ||
+            cq.cqDepth <= kSdkPollThreshold + 1 || (cq.cqDepth & (cq.cqDepth - 1)) != 0 ||
+            cq.cqeSize < sizeof(uint64_t) || cq.cqeSize % sizeof(uint64_t) != 0 || cq.scqVa == 0 || cq.dbVa == 0)
+            return {};
+        return {entity, sq.sqDepth, cq.cqDepth, cq.cqeSize, cq.scqVa, cq.dbVa};
+    }
+
+    static __aicore__ bool valid_direct_window(uint32_t blocks, uint32_t batches) {
+        return (blocks & 1) == 0 && blocks >= uint64_t{batches} * direct_wqe_count(1) &&
+            blocks <= uint64_t{batches} * direct_wqe_count(kMaxDirectRows);
+    }
+
+    static __aicore__ int32_t direct_credit(const DirectQueue& queue, uint32_t needed) {
+        const uint32_t blocks = queue.entity->sqHead - queue.entity->sqTail;
+        const uint32_t batches = queue.entity->cqHead - queue.entity->cqTail;
+        if (blocks >= queue.sq_depth || batches >= queue.cq_depth || !valid_direct_window(blocks, batches))
+            return -1;
+        return blocks + needed < queue.sq_depth - kSdkPollThreshold &&
+            batches + 1 < queue.cq_depth - kSdkPollThreshold;
+    }
+
+    // Each committed batch has a CQE only for its terminal ordered write.
+    // Its CQE names the SQ entry that also retires every preceding RO write.
+    static __aicore__ int32_t reap_direct(const DirectQueue& queue) {
+        if (direct_credit(queue, 0) < 0)
+            return -1;
+        const uint32_t cq_start = queue.entity->cqTail;
+        const uint32_t cq_head = queue.entity->cqHead;
+        const uint32_t sq_head = queue.entity->sqHead;
+        uint32_t cq_tail = cq_start;
+        uint32_t sq_tail = queue.entity->sqTail;
+        while (cq_tail != cq_head) {
+            const uint64_t offset = uint64_t{cq_tail & (queue.cq_depth - 1)} * queue.cqe_size;
+            const uint64_t entry = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(queue.cq_addr + offset));
+            const uint32_t header = static_cast<uint32_t>(entry);
+            const uint32_t owner = (header >> 2) & 1;
+            if (owner == ((cq_tail / queue.cq_depth) & 1))
+                break;
+            const auto status = static_cast<int32_t>(header >> 16);
+            if (status != 0)
+                return -status - 1;
+            const uint32_t sq_index = static_cast<uint32_t>(entry >> 32) & 0xffffU;
+            const uint32_t blocks = ((sq_index - sq_tail) & (queue.sq_depth - 1)) + 1;
+            if (!valid_direct_window(blocks, 1) || blocks > sq_head - sq_tail ||
+                !valid_direct_window(sq_head - sq_tail - blocks, cq_head - cq_tail - 1))
+                return -1;
+            sq_tail += blocks;
+            ++cq_tail;
+        }
+        if (cq_tail != cq_start) {
+            queue.entity->sqTail = sq_tail;
+            queue.entity->cqTail = cq_tail;
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(queue.cq_doorbell), cq_tail & 0x00ffffffU);
+        }
+        return 0;
     }
 
     __aicore__ int32_t drain_after_posts(uint64_t channel, int32_t post_status) {
@@ -141,6 +224,78 @@ public:
         if (!initialized_ || channel == 0)
             return -1;
         return comm_.Drain(channel);
+    }
+
+    __aicore__ bool can_post_direct(uint64_t channel) const {
+        const auto queue = direct_queue(channel);
+        return queue.entity != nullptr && queue.entity->sqHead == queue.entity->sqTail &&
+            queue.entity->cqHead == queue.entity->cqTail;
+    }
+
+    __aicore__ int32_t poll_direct_drain(uint64_t channel) const {
+        const auto queue = direct_queue(channel);
+        if (queue.entity == nullptr)
+            return -1;
+        const auto status = reap_direct(queue);
+        return status < 0 ? status : queue.entity->sqHead == queue.entity->sqTail;
+    }
+
+    // Stage one WQE per X and SF row, plus the existing contiguous route map.
+    // Only the ordered ready WQE commits the batch and requests a CQE.
+    // Return 0 for backpressure without posting any WQE.
+    __aicore__ int32_t try_post_direct_batch(
+            uint64_t channel, uint64_t packet_dst, uint64_t ready_dst, uint32_t rows,
+            uint32_t map_header_bytes, uint64_t map_bytes, uint32_t token_bytes,
+            uint32_t scale_count, uint32_t topk, uint32_t num_tokens,
+            __gm__ const uint32_t* routes, __gm__ const uint8_t* tokens, __gm__ const int16_t* scales,
+            __gm__ uint64_t* ready_src, uint64_t stamp) {
+        const auto remote = remote_window(channel);
+        const auto queue = direct_queue(channel);
+        if (remote.addr == 0 || queue.entity == nullptr || rows == 0 || rows > kMaxDirectRows ||
+                routes == nullptr || tokens == nullptr || scales == nullptr || ready_src == nullptr || topk == 0)
+            return -1;
+        const uint64_t scale_bytes = uint64_t{scale_count} * sizeof(int16_t);
+        const uint64_t route_bytes = rows * sizeof(uint32_t);
+        if (map_header_bytes + route_bytes > map_bytes || token_bytes == 0 || scale_bytes == 0 ||
+            !in_write_range(packet_dst, map_bytes + uint64_t{rows} * (token_bytes + scale_bytes), remote.size) ||
+            !in_write_range(ready_dst, sizeof(uint64_t), remote.size))
+            return -1;
+        const uint32_t needed = direct_wqe_count(rows);
+        auto credit = direct_credit(queue, needed);
+        if (credit == 0) {
+            const auto reclaimed = reap_direct(queue);
+            if (reclaimed < 0)
+                return reclaimed;
+            credit = direct_credit(queue, needed);
+        }
+        if (credit <= 0)
+            return credit;
+
+        uint32_t source_tokens[kMaxDirectRows];
+        for (uint32_t row = 0; row < rows; ++row) {
+            source_tokens[row] = asc_load_dev(const_cast<__gm__ uint32_t*>(routes + row)) / topk;
+            if (source_tokens[row] >= num_tokens)
+                return -1;
+        }
+        asc_store_dev(ready_src, stamp);
+        asc_sync_data_barrier(DSB_DDR);
+        const uint64_t x_dst = remote.addr + packet_dst + map_bytes;
+        const uint64_t sf_dst = x_dst + uint64_t{rows} * token_bytes;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint32_t source = source_tokens[row];
+            auto status = post_window_write<kDirectDataConfig, false>(channel, x_dst + uint64_t{row} * token_bytes,
+                tokens + uint64_t{source} * token_bytes, token_bytes);
+            if (status == 0)
+                status = post_window_write<kDirectDataConfig, false>(channel, sf_dst + uint64_t{row} * scale_bytes,
+                    scales + uint64_t{source} * scale_count, scale_bytes);
+            if (status != 0)
+                return -1;
+        }
+        auto status = post_window_write<kDirectDataConfig, false>(channel, remote.addr + packet_dst + map_header_bytes,
+            routes, route_bytes);
+        if (status == 0)
+            status = post_window_write<kWindowReadyConfig>(channel, remote.addr + ready_dst, ready_src, sizeof(uint64_t));
+        return status == 0 ? static_cast<int32_t>(rows) : -1;
     }
 
     // Adjacent packets already form one GM range. The final packet's prefix

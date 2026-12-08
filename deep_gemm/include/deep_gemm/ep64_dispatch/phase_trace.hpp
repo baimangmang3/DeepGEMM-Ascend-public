@@ -31,6 +31,7 @@ enum class PhaseEvent : uint64_t {
     DispatchFirstExpertTrim = 62,
     DispatchFirstMteWrite = 63,
     DispatchFirstMteInboxRead = 64,
+    DispatchDirectBatch = 65,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;
