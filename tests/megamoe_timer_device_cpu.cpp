@@ -45,8 +45,12 @@ int main() {
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    sender.end_dispatch();
+    sender.end_combine();
+    assert(data[2 * COUNTERS_PER_CORE + COMBINE_END_OFFSET] > 0);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
+    assert(data[counts + DISPATCH_END_INDEX] > 0);
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
     assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
     assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));

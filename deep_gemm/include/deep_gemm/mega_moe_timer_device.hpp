@@ -45,10 +45,20 @@ public:
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2);
     }
+    __aicore__ void end_dispatch() {
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and lane_ % 3 == 2)
+            asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + DISPATCH_END_INDEX,
+                          static_cast<int64_t>(asc_get_system_cycle()));
+    }
+    __aicore__ void end_combine() {
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and lane_ % 3 == 2)
+            asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + COMBINE_END_OFFSET,
+                          static_cast<int64_t>(asc_get_system_cycle()));
+    }
     // One record per nonempty visit. A mixed M-block may be visited twice.
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
                              uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0, bool urma = false) {
-        const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
+        const int64_t end = (type == AIV_DISPATCH_BLOCK or type == AIV_COMBINE_BLOCK) ? start : static_cast<int64_t>(asc_get_system_cycle());
         if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2 or rows == 0)
             return;
         const uint32_t index = counts_[type]++;

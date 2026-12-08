@@ -1,12 +1,14 @@
-# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v8 JSON
+# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v10 JSON
 
 一套 8 节点 × 8 卡，同一个 EP64 session 依次跑 **balanced：BS32、64、96、128、256、512、1024**，最后追加 **BS1024 skew** 检查双行命中。均为每 rank BS、Flash (H5120 / I2304 / E384 / TopK6)、1 个 FP8 共享专家、`low_latency=True`。**不跑官方组，不跑 BS4096，不跑 Golden**。
 
-每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v8 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
+每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v10 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
+
+每个有任务的 AIV1 在 Dispatch 和 Combine 泳道各显示一条完整区间。JSON 使用单个带 `ts` 和 `dur` 的 `ph="X"` 事件，名称固定为 `AIV_DISPATCH` 或 `AIV_COMBINE`。各非空 M-block/pass 首次下发以同轨瞬时点显示，点携带块号、pass 和行数。Dispatch 从首次拉取 token 到本核最后确认写回完成。Combine 从首次搬入（MTE）或首次构造 WRITE（URMA）到本核最终确认发送完成。区间包含中途等待。两者均不在块间增加观测栅栏。SwiGLU 仍按 tile 确认写回完成。
 
 ## 1. 协调容器：提前 build 一次（不跑 NPU）
 
-在当前 checkout 根目录执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v8 的 buffer 长度编进了 host 扩展，需要重新编译匹配的 wheel。
+在当前 checkout 根目录执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v10 的 buffer 长度编进了 host 扩展，需要重新编译匹配的 wheel。
 
 ```bash
 set -eo pipefail
