@@ -33,6 +33,16 @@ SDK 单记录段最多容纳 65536 个 marker。每个物理 lane 预留 5 段�
 
 新内存格式为 MegaMoE timer **v9**，内部使用 TileXR `DeviceView ABI 2`。CSV 字段、物理核泳道、事件名、路由/tile 标签和 clock 坐标映射保持原有含义；离线解码器仍支持 v4/v8。v9 缓冲区每 rank 约 369 MiB，timer-off 不分配此空间。v9 buffer 不能交给旧扩展或旧解码器。
 
+### 接入开销与优化边界
+
+按TileXR `AGENTS.md` 指向的profiling规格与调试经验核对，当前接入有以下开销点，尚未完成对应的优化A/B：
+
+- `PipelineTimer::mark()` 每次构造 `Recorder<1>`、采样并立即 `Flush(writer, 1)`，没有使用Recorder多个本地槽暂存事件。`DirectWriter` 每个marker分别向GM的timestamp和event ID数组赋值。可考虑在保持固定Marker语法、事件顺序、短尾和溢出检测的前提下批量暂存；SDK的Flush自身仍逐条写GM，批量并不自动减少写出字节数，不能预先承诺加速幅度。
+- 所有96个lane均按全部18个动态事件族的上限预留5段，实际kernel与解码器限制了AIC、AIV0、AIV1各自允许的事件族。按现有每族8192个区间的上限静态计算，三种角色分别最多需要2、1、3段；保留现有tag字段时，布局理论大小约152.62MiB，而当前为368.67MiB。这只是尚未实现的静态容量估算，需同时修改Host/device布局、映射和边界测试，不能直接截短现有buffer。
+- 当前分配清零整个约368.67MiB的buffer，调用方导出也通过整buffer的 `timer.cpu().numpy()` 拷贝到Host。SDK按count读取有效前缀，未写的payload不参与解码；可核对是否仅初始化协议状态、按已提交前缀收集。该成本位于已报告PMU区间外，会影响Host侧采集耗时和内存占用，不能用它解释kernel内的全部timer增量。
+
+优化时保留64-byte lane/state间距及stream完成后的Host读取约定。`timer0` 的空编译特化、实际加载二进制、框架PMU与kernel插桩开关要分开验证。三处工作完成 `wait_for_stores()` 在原生v8基线中已经存在；未经单独对照，不应将其成本归为本PR新增，也不应直接删除这些完成边界。当前没有汇编或PMU证据证明switch分支或寄存器spill是BS512较高增量的原因。
+
 手动调用时复用原 API，并在每次采样前重置状态：
 
 ```python

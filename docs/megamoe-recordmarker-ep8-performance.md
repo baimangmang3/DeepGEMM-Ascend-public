@@ -54,8 +54,8 @@ BS512 后续单独增加了8组交叉复测，较高开销稳定重现，详见�
 ## 数据与复现证据
 
 - 成功运行：`abba-20261208-213247`。
-- [完整统计、配置、成对比较及占用记录](results/recordmarker-ep8-comparison.json)。其中另含每轮rank极差及全部480个rank样本的Min/P50/P95/Max。
-- [全部5760个正式rank样本](results/recordmarker-ep8-samples.csv)。字段为BS、group、timer、rank、iteration、duration_us。
+- 完整统计、配置、成对比较及占用记录保存在仓库外的 `abba-20261208-213247/comparison.json`，另含每轮rank极差及全部480个rank样本的Min/P50/P95/Max。
+- 全部5760个正式rank样本保存在同一外部归档的 `samples.csv`，字段为BS、group、timer、rank、iteration、duration_us。原始样本和统计JSON不提交到源码仓库。
 - 完整启动驱动、构建日志、PMU文件、CSV/JSON trace及失败现场保存在实验共享目录；运行依赖从本地临时缓存执行，结果已回收共享存储。
 - 整个实验目录实际占用约1.53GiB，其中成功正式结果约1.29GiB、native扩展约7.81MiB，其余为先前运行与日志；统计时共享盘剩余约282.36TiB。复用的Python/CANN运行依赖未重复计入新实验目录。
 
@@ -76,6 +76,32 @@ P50增加 **39.696μs / +9.84%**。四次成对比较分别为 **+9.60%、+9.98%
 
 复测支持BS512约10%的整个timer-on路径开销可重现，具体原因尚未定位。当前timer-on路径包含原有Dispatch/SwiGLU/Combine完成边界的 `wait_for_stores()`，也包含Recorder采样和GM写出；本次没有将这些部分分别开关，不能把全部增量归因于单次 `RecordMarker` 调用。
 
-- [复测完整分布、各组、各rank及工作事件核对](results/recordmarker-bs512-retest.json)。
-- [全部1920个复测rank样本](results/recordmarker-bs512-retest-samples.csv)。原先端口占用导致的初始化失败没有性能样本，不合入本次统计。
+- 复测完整分布、各组、各rank及工作事件核对保存在仓库外的 `bs512-retest-20261208-221005/comparison.json`。
+- 全部1920个复测rank样本保存在同一外部归档的 `samples.csv`。原先端口占用导致的初始化失败没有性能样本，不合入本次统计。
 - 复测结果目录实际占用约0.43GiB；统计时共享盘余约282.34TiB。
+
+## Dispatch入口到Combine尾部的全局Marker包络
+
+端点采用现有 `KERNEL_TIMING`：首点位于必要的 `asc_init` 和lane编号之后、Dispatch metadata搬运之前；尾点位于Combine/归约输出的MTE3完成等待之后、最终 `timer.flush()` 之前。full为融合kernel，没有独立的Dispatch与Combine kernel launch。业务必需的通信完成等待仍计入区间，最后的计时器flush/publish不计入。
+
+逐rank用本次clock校准的 `offset_cycles` 对齐到rank0，再计算：
+
+```text
+global_begin = min(rank, lane)(start_cycle + offset_cycles[rank])
+global_end   = max(rank, lane)(end_cycle   + offset_cycles[rank])
+duration_us  = (global_end - global_begin) / 1000
+```
+
+单位μs。这里只统计各timer-on组最后一次实际留存的trace，样本数不是前述PMU的60/120轮；timer0关闭这些Marker，因此不为它填入此Marker口径，也不计算混合口径的0/1比值。
+
+| 数据集 | BS/rank | 留存次数 | Min | P50 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原六档采样 | 32 | 2 | 324.293 | 324.648 | 325.002 |
+| 原六档采样 | 64 | 2 | 352.840 | 353.126 | 353.411 |
+| 原六档采样 | 128 | 2 | 359.421 | 359.869 | 360.317 |
+| 原六档采样 | 256 | 2 | 369.047 | 369.599 | 370.151 |
+| 原六档采样 | 512 | 2 | 435.167 | 435.937 | 436.707 |
+| 原六档采样 | 1024 | 2 | 653.447 | 654.250 | 655.053 |
+| BS512追加复测 | 512 | 4 | 435.986 | 437.172 | 438.219 |
+
+BS512复测四次分别为：组2 **437.456**、组3 **436.888**、组5 **438.219**、组8 **435.986**。每次均核对8个rank的共同clock参考；32份rank级trace的首尾Marker都位于同次PMU task的start/end之间。完整逐rank端点保存在仓库外的 `marker-global-envelope.json`。
