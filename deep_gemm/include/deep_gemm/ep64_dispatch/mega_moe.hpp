@@ -1226,6 +1226,7 @@ struct PriorityDispatchPeer {
     uint32_t rank = 0;
     uint32_t pack_expert = 0;
     uint32_t pack_row = 0;
+    uint32_t first_mte_rows_sent = 0;
     uint32_t submitted_batches = 0;
     uint32_t pending_first = 0;
     uint32_t pending_last = 0;
@@ -1236,6 +1237,43 @@ template <const auto& kWorkspace>
 constexpr __aicore__ uint32_t get_expert_packer_count() {
     constexpr uint32_t available = kNumAICores - (kWorkspace.config.num_ranks - 1);
     return available < layout::kDispatchBatchWorkers ? available : layout::kDispatchBatchWorkers;
+}
+
+template <const auto& kWorkspace, bool kTrace>
+__aicore__ inline void write_dispatch_first_mte_row(
+        __gm__ uint8_t* buffer, __gm__ uint8_t* peer_base, uint32_t num_tokens,
+        uint32_t rank, uint32_t peer, uint32_t slot, uint64_t epoch,
+        const ub_ptr<float8_e4m3_t>& ub_token, const ub_ptr<int16_t>& ub_scale, PhaseTrace<kTrace>& trace) {
+    constexpr auto& config = kWorkspace.config;
+    constexpr uint32_t experts_per_rank = config.num_experts / config.num_ranks;
+    const uint64_t begin = trace.now();
+    const auto route = kWorkspace.expert_token_topk_idx.get_ptr(
+        buffer, uint64_t{peer * experts_per_rank} * config.num_src_slots_per_expert + slot);
+    const uint32_t token = asc_load_dev(route) / config.num_topk;
+    if (token >= num_tokens)
+        trap();
+
+    copy_gm_to_ub(ub_token, kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * config.hidden),
+                  config.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+    copy_gm_to_ub(ub_scale.ptr(), kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * config.num_input_sf_pairs),
+                  1, config.num_input_sf_pairs, config.num_input_sf_pairs * sizeof(int16_t),
+                  asc_load_l2_cache_mode::NOTALLOC_KEEP);
+    notify<PIPE_MTE2, PIPE_MTE3>(kPackFull);
+    wait<PIPE_MTE2, PIPE_MTE3>(kPackFull);
+    const uint64_t row = uint64_t{rank} * layout::kDispatchFirstMteRows + slot;
+    copy_ub_to_gm(kWorkspace.dispatch_first_mte_inbox.data.get_ptr(peer_base, row * config.hidden),
+                  ub_token.ptr(), 1, config.hidden, config.hidden, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+    copy_ub_to_gm(kWorkspace.dispatch_first_mte_inbox.sf.get_ptr(peer_base, row * config.num_input_sf_pairs),
+                  ub_scale.ptr(), 1, config.num_input_sf_pairs, config.num_input_sf_pairs * sizeof(int16_t),
+                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+    // Keep the prefix release behind both remote stores before reusing UB.
+    notify<PIPE_MTE3, PIPE_S>(kCommDone);
+    wait<PIPE_MTE3, PIPE_S>(kCommDone);
+    asc_sync_data_barrier(DSB_DDR);
+    const uint64_t ready = (epoch << layout::kDispatchFirstMteCountBits) | (slot + 1);
+    asc_store_dev(kWorkspace.dispatch_first_mte_ready.get_ptr(peer_base, rank), ready);
+    constexpr uint64_t row_bytes = config.hidden + uint64_t{config.num_input_sf_pairs} * sizeof(int16_t);
+    trace.end(PhaseEvent::DispatchFirstMteWrite, begin, peer, slot, row_bytes, epoch);
 }
 
 template <const auto& kWorkspace, bool kTwoRowPack = false, bool kTrace>
@@ -1728,7 +1766,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
                         if (core_idx == 0 and pull.expert.local_expert_idx == 0) {
                             // Use the verified prefix counts, not just the metadata hint.
-                            // The first routed block already consumes the skipped rows via MTE.
+                            // The MTE prefix supplies the rows omitted from the URMA packet.
                             const bool can_trim = pull.uniform_src_counts and pull.max_src_count == layout::kDispatchExpertChunkRows;
                             asc_store_dev(&kWorkspace.dispatch_epoch.get_ptr(buffer)->first_packet_trim,
                                           (dispatch_epoch << 1) | can_trim);
@@ -1846,11 +1884,26 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             auto token_cache = kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             auto scale_cache = kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             const bool remote_input = src_rank_idx != rank_idx;
-            // Block zero can use the same original input as pure MTE after
-            // its route record arrives. The sender still fills the URMA inbox.
-            const bool first_block_mte = kWorkspace.dispatch_urma_first_block_mte and pull.pool_block_idx == 0;
+            const bool trim_first_packet = layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency> and
+                pull.expert.local_expert_idx == 0 and pull.uniform_src_counts and
+                pull.max_src_count == layout::kDispatchExpertChunkRows;
+            const bool first_mte_inbox = remote_input and trim_first_packet and src_slot_idx < layout::kDispatchFirstMteRows;
+            // Retain the direct-read first block for shapes that do not trim a packet.
+            const bool first_block_mte = kWorkspace.dispatch_urma_first_block_mte and pull.pool_block_idx == 0 and
+                not trim_first_packet;
+            uint64_t first_mte_ready = 0;
             if constexpr (kWorkspace.dispatch_urma_expert_segments) {
-                if (remote_input and not first_block_mte) {
+                if (first_mte_inbox) {
+                    first_mte_ready = asc_load_dev(kWorkspace.dispatch_first_mte_ready.get_ptr(buffer, src_rank_idx));
+                    if (first_mte_ready >> layout::kDispatchFirstMteCountBits != dispatch_epoch or
+                            (first_mte_ready & layout::kDispatchFirstMteCountMask) <= src_slot_idx)
+                        return round;
+                    asc_sync_data_barrier(DSB_DDR);
+                    const uint64_t row = uint64_t{src_rank_idx} * layout::kDispatchFirstMteRows + src_slot_idx;
+                    token_src = kWorkspace.dispatch_first_mte_inbox.data.get_ptr(buffer, row * kConfig.hidden);
+                    scale_src = kWorkspace.dispatch_first_mte_inbox.sf.get_ptr(buffer, row * kConfig.num_input_sf_pairs);
+                    token_cache = scale_cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
+                } else if (remote_input and not first_block_mte) {
                     const uint32_t expert = pull.expert.local_expert_idx;
                     uint32_t required_prefix = expert + 1;
                     uint32_t packet_row = src_slot_idx;
@@ -1865,15 +1918,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         offset += src_slot_idx / chunk_rows * full_chunk_bytes;
                         packet_row = src_slot_idx % chunk_rows;
                         rows = min(rows - (src_slot_idx - packet_row), chunk_rows);
-                        if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
-                            if (expert == 0 and pull.uniform_src_counts and pull.max_src_count == chunk_rows) {
-                                // Use the same count predicate as the destination's trim grant.
-                                // Slots before this suffix are consumed by block zero's MTE path.
-                                if (packet_row < layout::kDispatchFirstMteRows)
-                                    trap();
-                                packet_row -= layout::kDispatchFirstMteRows;
-                                rows -= layout::kDispatchFirstMteRows;
-                            }
+                        if (trim_first_packet) {
+                            // Earlier slots arrive through the separate MTE inbox.
+                            if (packet_row < layout::kDispatchFirstMteRows)
+                                trap();
+                            packet_row -= layout::kDispatchFirstMteRows;
+                            rows -= layout::kDispatchFirstMteRows;
                         }
                     }
                     const uint64_t required = (dispatch_epoch << expert_stamp_bits) | required_prefix;
@@ -2055,6 +2105,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             trace.record(PhaseEvent::DispatchIssue, pull_begin, issue_end,
                          pull.pool_block_idx, pull.expert.local_expert_idx, 1, row_trace);
+            if (first_mte_inbox)
+                trace.record(PhaseEvent::DispatchFirstMteInboxRead, pull_begin, issue_end,
+                             pull.pool_block_idx, src_rank_idx, src_slot_idx, first_mte_ready);
             if (trace_remote_mte) {
                 constexpr uint64_t row_bytes = kConfig.hidden + uint64_t{kConfig.num_input_sf_pairs} * sizeof(int16_t);
                 trace.record(PhaseEvent::DispatchFirstBlockMteRead, mte_begin, issue_end,
@@ -2665,6 +2718,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
                     asc_sync_data_barrier(DSB_DDR);
                     const uint32_t total_rows = asc_load_dev(&source->rows);
+                    if constexpr (layout::kTrimFirstDispatchPacket<kWorkspace, kLowLatency>) {
+                        if (expert == 0 and total_rows == layout::kDispatchExpertChunkRows and
+                                state.first_mte_rows_sent < layout::kDispatchFirstMteRows) {
+                            // The dedicated inbox can be written before the receiver has
+                            // published its trim decision. Yield after each released row.
+                            write_dispatch_first_mte_row<kWorkspace>(buffer, peer_base, num_tokens, rank_idx, peer,
+                                state.first_mte_rows_sent, dispatch_epoch, priority_pack_token, priority_pack_sf, trace);
+                            ++state.first_mte_rows_sent;
+                            next_priority_peer = (peer_index + 1) % priority_peer_slots;
+                            packing_progressed = true;
+                            break;
+                        }
+                    }
                     const uint32_t logical_rows = min(total_rows - state.pack_row, layout::kDispatchExpertChunkRows);
                     if (logical_rows != 0) {
                         if (prefetch_round) {

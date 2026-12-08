@@ -59,6 +59,10 @@ constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
 
 constexpr uint32_t kDispatchExpertChunkRows = 16;
+constexpr uint32_t kDispatchFirstMteRows = 4;
+constexpr uint32_t kDispatchFirstMteCountBits = 3;
+constexpr uint64_t kDispatchFirstMteCountMask = (1U << kDispatchFirstMteCountBits) - 1;
+static_assert(kDispatchFirstMteRows < (1U << kDispatchFirstMteCountBits));
 constexpr uint32_t kDispatchExpertChunkStampBits = 18;
 constexpr uint32_t kDispatchExpertChunksPerExpert = kNumFastSrcSlotsPerExpert / kDispatchExpertChunkRows;
 static_assert(kNumFastSrcSlotsPerExpert % kDispatchExpertChunkRows == 0);
@@ -316,6 +320,8 @@ public:
     bool dispatch_urma_interleave_pull;
     bool dispatch_urma_prioritize_epilogue;
     bool dispatch_urma_pack_after_recv_counts;
+    const bool dispatch_first_mte_write = dispatch_urma_first_block_mte and dispatch_urma_expert_segments and
+        dispatch_urma_prioritize_epilogue;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -356,6 +362,11 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_expert_inbox_ready{
         next_offset, dispatch_urma_expert_segments ? config.num_ranks : 0,
         dispatch_urma_expert_segments ? kL2SectorBytes : 1};
+
+    // Separate from the URMA prefix so early writes cannot overlap fallback packets.
+    Buffer<uint64_t, kL2SectorBytes> dispatch_first_mte_ready{
+        next_offset, dispatch_first_mte_write ? config.num_ranks : 0,
+        dispatch_first_mte_write ? kL2SectorBytes : 1};
 
     // Fixed control offsets let consecutive views publish requests safely.
     Buffer<uint64_t, kL2SectorBytes> dispatch_first_request_ready{
@@ -517,6 +528,10 @@ public:
         next_offset, dispatch_urma_direct_first_x ? BLOCK_M : 0,
         dispatch_urma_direct_first_x ? kL2SectorBytes : 1};
 
+    FP8Buffer dispatch_first_mte_inbox{
+        next_offset, dispatch_first_mte_write ? uint64_t{config.num_ranks} * kDispatchFirstMteRows : 0,
+        config.hidden};
+
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
     constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, bool dispatch_urma_write_batched = false,
@@ -539,13 +554,7 @@ public:
         dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts) {}
 };
 
-constexpr uint32_t kDispatchTrimRanks = 64;
-constexpr uint32_t kDispatchFirstMteRows = BLOCK_M / kDispatchTrimRanks;
-static_assert(kDispatchFirstMteRows == 4);
-
 template <const auto& kWorkspace, bool kLowLatency>
-constexpr bool kTrimFirstDispatchPacket = kLowLatency and kWorkspace.dispatch_urma_first_block_mte and
-    kWorkspace.dispatch_urma_expert_segments and kWorkspace.dispatch_urma_prioritize_epilogue and
-    kWorkspace.config.num_ranks == kDispatchTrimRanks and kDispatchExpertChunkRows == 16;
+constexpr bool kTrimFirstDispatchPacket = kLowLatency and kWorkspace.dispatch_first_mte_write;
 
 } // namespace deep_gemm::ep64_dispatch::layout
