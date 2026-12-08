@@ -39,6 +39,7 @@ enum ProgressStage : uint32_t {
     kLinear1Ready,  // Quantized Linear2 inputs ready
     kLinear2Ready,  // BF16 expert outputs ready
     kCombineSent,   // AIV1 MTE3 stores have completed a producer prefix
+    kLinear1SecondReady,
     kNumProgressStages
 };
 

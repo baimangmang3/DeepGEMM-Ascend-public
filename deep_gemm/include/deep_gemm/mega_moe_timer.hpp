@@ -2,7 +2,7 @@
 
 namespace AscendTimer {
 // v5: one interval per Dispatch tile/lane and vector-complete SwiGLU quantization.
-constexpr int TIMER_PROTOCOL_VERSION = 5;
+constexpr int TIMER_PROTOCOL_VERSION = 6;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -32,6 +32,7 @@ enum DynamicTimingType {
     AIV_COMBINE_ISSUE,
     AIV_REDUCE_ISSUE,
     AIV1_SCHED_POLL,
+    AIV_SHARED_INPUT_EXPAND,
     DYNAMIC_TYPE_COUNT_ENUM
 };
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual

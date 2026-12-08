@@ -205,7 +205,7 @@ class TimerTests(unittest.TestCase):
         raw.event(2, 'AIV_DISPATCH_ISSUE', 3250, 3400, tile=7, rows=2)
         raw.event(2, 'AIV1_SCHED_POLL', 2150, 3050)
         raw.event(2, 'AIV_DISPATCH_BLOCK', 3250, 3600, tile=7)
-        raw.event(2, 'AIV_SWIGLU_QUANT', 4100, 4500)
+        raw.event(1, 'AIV_SWIGLU_QUANT', 4100, 4500)
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(raw, directory, 12), 103)
             stem = Path(directory) / 'rank0012_timer'

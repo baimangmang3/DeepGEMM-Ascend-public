@@ -213,8 +213,8 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] != 5:
-                    raise RuntimeError(f'Expected native timer protocol 5: {directory}, rank {rank}')
+                if metadata['timer_protocol'] != 6:
+                    raise RuntimeError(f'Expected native timer protocol 6: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
