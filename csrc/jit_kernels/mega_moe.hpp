@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
+
 #include <torch/types.h>
 #include <functional>
 
@@ -46,12 +49,61 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    const char* combine_format = "BFloat16";
+    if (is_low_latency) {
+        const char* choice = std::getenv("DG_MEGA_MOE_LL_COMBINE");
+        const std::string_view mode = choice == nullptr ? "bf16" : choice;
+        if (mode == "mxfp8") {
+            const char* optimize = std::getenv("DG_LL_FP8_COMBINE");
+            combine_format = optimize != nullptr and std::string_view(optimize) == "1" ? "MxFp8Optimized" : "MxFp8";
+        } else {
+            DJ_HOST_ASSERT(mode == "bf16", "DG_MEGA_MOE_LL_COMBINE must be mxfp8 or bf16");
+        }
+    }
+    const auto read_switch = [](const char* name, bool fallback) {
+        const char* setting = std::getenv(name);
+        if (setting == nullptr)
+            return fallback;
+        const std::string_view value(setting);
+        DJ_HOST_ASSERT(value == "0" or value == "1", "{} must be 0 or 1", name);
+        return value == "1";
+    };
+    const std::string_view wire_format(combine_format);
+    uint32_t pack_rows = 1;
+    bool interleave_rows = false, grouped_quant = false, staged_quant = false;
+    if (wire_format == "MxFp8" or wire_format == "MxFp8Optimized") {
+        const bool optimize_send = read_switch("DG_LL_COMBINE_OPTIMIZED_SEND", true);
+        grouped_quant = config.hidden % (4 * mega_moe::layout::kCombineMxGroup) == 0 and
+                        read_switch("DG_LL_COMBINE_GROUPED_QUANT", optimize_send);
+        if (wire_format == "MxFp8Optimized" and config.hidden == 5120) {
+            const bool can_pack = config.num_topk == 6 and config.num_max_tokens_per_rank <= 4096 and
+                                  args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+            const char* setting = std::getenv("DG_LL_COMBINE_PACK");
+            const std::string_view value = setting == nullptr ? "auto" : setting;
+            if (value == "auto") {
+                if (can_pack and args.urma_channels != nullptr)
+                    pack_rows = mega_moe::layout::auto_urma_pack_rows(args.num_tokens, config.num_topk, config.num_experts);
+            } else {
+                DJ_HOST_ASSERT(value == "1" or value == "2" or value == "3", "DG_LL_COMBINE_PACK must be auto, 1, 2 or 3");
+                pack_rows = value.front() - '0';
+                DJ_HOST_ASSERT(pack_rows == 1 or can_pack,
+                               "Packed combine requires Top-6, capacity <= 4096, BF16 output and no RMSNorm");
+            }
+            staged_quant = grouped_quant and read_switch("DG_LL_COMBINE_STAGED_QUANT", false);
+            interleave_rows = pack_rows == 1 and optimize_send and args.urma_channels == nullptr and
+                              config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff and config.num_ranks == 64 and args.num_tokens == 256 and
+                              config.num_max_tokens_per_rank == 256 and config.num_topk == 6 and config.num_experts == 384 and
+                              config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+        }
+    }
+    const auto sender_args = (interleave_rows or grouped_quant or pack_rows > 1)
+        ? std::format(", {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, pack_rows) : "";
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}, {}{}>);
 }}
 
 )",
@@ -60,7 +112,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz);
+        args.rms_weight != nullptr, combine_format, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz, sender_args);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)
@@ -78,12 +130,12 @@ static void __instantiate() {{
     if (args.urma_channels != nullptr) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
+                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, uint32_t{0}, args.urma_channels, args.urma_rows);
         return;
     }
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
+                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, uint32_t{0});
 }
 
 } // namespace deep_gemm

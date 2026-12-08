@@ -59,6 +59,7 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    torch::Tensor combine_urma_stats;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
@@ -83,7 +84,8 @@ struct SymmBuffer {
         const c10::DeviceGuard guard(buffer.device());
         allocation->init_urma(kNumAICores, rank_hosts);
         if (!combine_urma_rows.defined()) {
-            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
+            combine_urma_stats = torch::empty({3, kNumAICores}, buffer.options().dtype(torch::kInt32));
+            combine_urma_rows = combine_urma_stats[0];
         }
         return combine_urma_rows;
     }
@@ -287,6 +289,14 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("_combine_urma_stats", &SymmBuffer::combine_urma_stats)
+        .def("_return_map", [](SymmBuffer& h, uint32_t experts, uint32_t capacity, uint32_t topk,
+                               uint32_t hidden, uint32_t intermediate, uint32_t shared, uint32_t sync) {
+            const auto cfg = get_workspace(h.buffer_ptrs.size(), experts, capacity, topk, hidden, intermediate, shared, sync).config;
+            const auto ws = h.get_workspace(cfg);
+            return h.buffer.narrow(0, ws.token_dst_metadata.offset, int64_t{capacity} * topk * 4)
+                .view(torch::kInt32).view({capacity, topk});
+        })
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);

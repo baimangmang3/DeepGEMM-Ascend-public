@@ -194,8 +194,6 @@ class MegaMoECase:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
                                       low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
-        if timer is not None:
-            timer.zero_()
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(

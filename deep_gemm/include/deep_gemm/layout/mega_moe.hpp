@@ -8,8 +8,36 @@
 
 namespace deep_gemm::mega_moe::layout {
 
+// Preserve the production specializations' IDs from the AIV1 branch.
+enum class CombineWireFormat { BFloat16 = 0, MxFp8 = 2, MxFp8Optimized = 3 };
+
+constexpr uint32_t kCombineMxGroup = 32;
+constexpr uint32_t kCombineScaleScratchBytes = 256;
+// LL compact routes carry two 15-bit indices below the arrival bit.
+constexpr uint32_t kReturnShift = 15, kRouteMask = (1u << kReturnShift) - 1;
+
+// Expected rows sent by one source rank to one expert under balanced routing.
+constexpr uint32_t auto_urma_pack_rows(uint32_t source_tokens, uint32_t topk, uint32_t experts) {
+    return uint64_t{source_tokens} * topk >= uint64_t{5} * experts ? 3 : 2;
+}
+
+__aicore__ constexpr bool is_combine_mxfp8(CombineWireFormat format) {
+    return format == CombineWireFormat::MxFp8 or format == CombineWireFormat::MxFp8Optimized;
+}
+
+__aicore__ constexpr bool supports_inplace_combine(uint32_t hidden) {
+    return hidden >= kCombineScaleScratchBytes and hidden % 128 == 0 and
+        hidden <= kCombineScaleScratchBytes * kCombineMxGroup;
+}
+
+__aicore__ constexpr uint32_t combine_mxfp8_row_bytes(uint32_t hidden) {
+    return hidden + aligned(hidden / kCombineMxGroup, kDataBlockBytes);
+}
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
+constexpr uint32_t kPackRun = BLOCK_M / kNumAICores;
+static_assert(BLOCK_M % kNumAICores == 0 and kNumAICores % kPackRun == 0);
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
@@ -259,6 +287,9 @@ public:
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    // Occupies the existing alignment gap before the next control sector.
+    Buffer<uint32_t> return_row_count{next_offset, 1};
+    Buffer<uint32_t> return_map_ready{next_offset, 1};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};

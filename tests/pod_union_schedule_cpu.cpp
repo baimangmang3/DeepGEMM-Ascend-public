@@ -8,6 +8,14 @@ namespace layout = deep_gemm::mega_moe::layout;
 namespace sched = deep_gemm::mega_moe::sched;
 using deep_gemm::kNumAICores;
 
+// One source rank to one routed expert; equality selects three rows.
+static_assert(layout::auto_urma_pack_rows(256, 6, 384) == 2);
+static_assert(layout::auto_urma_pack_rows(319, 6, 384) == 2);
+static_assert(layout::auto_urma_pack_rows(320, 6, 384) == 3);
+static_assert(layout::auto_urma_pack_rows(321, 6, 384) == 3);
+static_assert(layout::auto_urma_pack_rows(1024, 6, 384) == 3);
+static_assert(layout::auto_urma_pack_rows(1u << 31, 6, 1u << 31) == 3);
+
 constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3};
 constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};
 constexpr layout::Workspace kWorkspace{kConfig};
