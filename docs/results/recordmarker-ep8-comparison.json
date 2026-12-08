@@ -1,0 +1,582 @@
+{
+  "candidate": "184bb5a6e97669dfd5ad702a49f355cf7888bfbb",
+  "host": "rack08os3",
+  "samples": 5760,
+  "statistics": "per-iteration slowest rank, 60 rounds per timer mode",
+  "cases": [
+    {
+      "bs": 32,
+      "timer0": {
+        "count": 60,
+        "min": 311.703,
+        "max": 318.228,
+        "p50": 313.1835,
+        "p95": 314.8391
+      },
+      "timer1": {
+        "count": 60,
+        "min": 326.417,
+        "max": 332.308,
+        "p50": 328.134,
+        "p95": 329.9966
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 0.8520000000000323,
+        "max": 3.2169999999999845,
+        "p50": 1.8604999999999734,
+        "p95": 2.686249999999995
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 0.9710000000000036,
+        "max": 5.236999999999966,
+        "p50": 2.5619999999999834,
+        "p95": 4.530700000000022
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 310.106,
+        "max": 318.228,
+        "p50": 312.1895,
+        "p95": 313.84999999999997
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 323.532,
+        "max": 332.308,
+        "p50": 326.95,
+        "p95": 328.49735
+      },
+      "delta_us": 14.950500000000034,
+      "change_percent": 4.7737189219738685,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 313.2365
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 328.18600000000004
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 327.918
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 313.1405
+        }
+      ],
+      "pair_change_percent": [
+        4.772591955279815,
+        4.719127675915447
+      ]
+    },
+    {
+      "bs": 64,
+      "timer0": {
+        "count": 60,
+        "min": 341.911,
+        "max": 346.444,
+        "p50": 343.095,
+        "p95": 345.02465
+      },
+      "timer1": {
+        "count": 60,
+        "min": 356.864,
+        "max": 363.317,
+        "p50": 357.967,
+        "p95": 360.09729999999996
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 0.6399999999999864,
+        "max": 3.2889999999999873,
+        "p50": 1.767499999999984,
+        "p95": 2.7171500000000086
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 1.0830000000000268,
+        "max": 6.586000000000013,
+        "p50": 2.427500000000009,
+        "p95": 4.006600000000011
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 340.213,
+        "max": 346.444,
+        "p50": 342.048,
+        "p95": 343.78355
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 353.992,
+        "max": 363.317,
+        "p50": 356.9275,
+        "p95": 358.5383
+      },
+      "delta_us": 14.871999999999957,
+      "change_percent": 4.334659496640869,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 343.031
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 357.8895
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 358.07550000000003
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 343.127
+        }
+      ],
+      "pair_change_percent": [
+        4.331532718617259,
+        4.356550198614517
+      ]
+    },
+    {
+      "bs": 128,
+      "timer0": {
+        "count": 60,
+        "min": 345.908,
+        "max": 352.229,
+        "p50": 347.06399999999996,
+        "p95": 348.18370000000004
+      },
+      "timer1": {
+        "count": 60,
+        "min": 363.936,
+        "max": 368.18,
+        "p50": 364.578,
+        "p95": 365.88960000000003
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 0.8770000000000095,
+        "max": 5.103999999999985,
+        "p50": 1.690499999999986,
+        "p95": 3.355150000000028
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 1.23599999999999,
+        "max": 5.742000000000019,
+        "p50": 2.2554999999999836,
+        "p95": 4.117399999999994
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 344.403,
+        "max": 352.229,
+        "p50": 346.132,
+        "p95": 347.73445
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 360.826,
+        "max": 368.18,
+        "p50": 363.4055,
+        "p95": 364.70735
+      },
+      "delta_us": 17.51400000000001,
+      "change_percent": 5.046331512343549,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 346.9405
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 364.5685
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 364.58799999999997
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 347.22799999999995
+        }
+      ],
+      "pair_change_percent": [
+        5.080986509214114,
+        4.999596806709139
+      ]
+    },
+    {
+      "bs": 256,
+      "timer0": {
+        "count": 60,
+        "min": 364.559,
+        "max": 368.291,
+        "p50": 365.51149999999996,
+        "p95": 366.6293
+      },
+      "timer1": {
+        "count": 60,
+        "min": 374.394,
+        "max": 376.976,
+        "p50": 375.1105,
+        "p95": 376.0941
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 1.0150000000000432,
+        "max": 5.3659999999999854,
+        "p50": 2.0459999999999923,
+        "p95": 3.2954000000000003
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 0.8100000000000023,
+        "max": 3.4529999999999745,
+        "p50": 1.5449999999999875,
+        "p95": 2.626599999999968
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 362.73,
+        "max": 368.291,
+        "p50": 364.33000000000004,
+        "p95": 365.75305
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 372.733,
+        "max": 376.976,
+        "p50": 374.228,
+        "p95": 375.2476
+      },
+      "delta_us": 9.599000000000046,
+      "change_percent": 2.626182760323559,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 365.3025
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 375.1105
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 375.106
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 365.6055
+        }
+      ],
+      "pair_change_percent": [
+        2.6848981323697396,
+        2.598565940610853
+      ]
+    },
+    {
+      "bs": 512,
+      "timer0": {
+        "count": 60,
+        "min": 402.039,
+        "max": 408.555,
+        "p50": 403.634,
+        "p95": 405.1483
+      },
+      "timer1": {
+        "count": 60,
+        "min": 440.732,
+        "max": 446.805,
+        "p50": 442.78999999999996,
+        "p95": 445.10745000000003
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 1.5269999999999868,
+        "max": 8.172000000000025,
+        "p50": 3.8009999999999877,
+        "p95": 5.205099999999985
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 1.3700000000000045,
+        "max": 7.435000000000002,
+        "p50": 4.438999999999993,
+        "p95": 6.523549999999985
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 398.651,
+        "max": 408.555,
+        "p50": 401.79200000000003,
+        "p95": 403.991
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 436.831,
+        "max": 446.805,
+        "p50": 440.52,
+        "p95": 443.21945
+      },
+      "delta_us": 39.15599999999995,
+      "change_percent": 9.700867617693243,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 403.7455
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 442.5765
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 443.023
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 403.5665
+        }
+      ],
+      "pair_change_percent": [
+        9.617692333413007,
+        9.776951258342791
+      ]
+    },
+    {
+      "bs": 1024,
+      "timer0": {
+        "count": 60,
+        "min": 638.159,
+        "max": 643.502,
+        "p50": 639.9670000000001,
+        "p95": 642.4703999999999
+      },
+      "timer1": {
+        "count": 60,
+        "min": 658.486,
+        "max": 670.21,
+        "p50": 662.5345,
+        "p95": 667.9312
+      },
+      "rank_range0": {
+        "count": 60,
+        "min": 2.923999999999978,
+        "max": 9.833999999999946,
+        "p50": 5.0815000000000055,
+        "p95": 7.303650000000004
+      },
+      "rank_range1": {
+        "count": 60,
+        "min": 2.8880000000000337,
+        "max": 11.521000000000072,
+        "p50": 7.625999999999976,
+        "p95": 10.752549999999973
+      },
+      "all_samples0": {
+        "count": 480,
+        "min": 633.601,
+        "max": 643.502,
+        "p50": 637.058,
+        "p95": 640.24705
+      },
+      "all_samples1": {
+        "count": 480,
+        "min": 650.493,
+        "max": 670.21,
+        "p50": 658.6455,
+        "p95": 663.5887
+      },
+      "delta_us": 22.56749999999988,
+      "change_percent": 3.526353702612761,
+      "groups": [
+        {
+          "group": 1,
+          "timer": 0,
+          "slowest_rank_p50_us": 639.894
+        },
+        {
+          "group": 2,
+          "timer": 1,
+          "slowest_rank_p50_us": 663.399
+        },
+        {
+          "group": 3,
+          "timer": 1,
+          "slowest_rank_p50_us": 662.1759999999999
+        },
+        {
+          "group": 4,
+          "timer": 0,
+          "slowest_rank_p50_us": 640.112
+        }
+      ],
+      "pair_change_percent": [
+        3.6732646344550757,
+        3.446896793061205
+      ]
+    }
+  ],
+  "native_sha256": "bc2cff4ca8e48beca260643d34903532a0391c8e85461103c9e22275bcac1470",
+  "settings": {
+    "ranks": 8,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "routing": "balanced",
+    "low_latency": true,
+    "output": "BF16",
+    "combine": "MTE (EP8 auto)",
+    "clock": 1,
+    "lead_us": 200000,
+    "warmups": 10,
+    "iterations_per_group": 30,
+    "order": [
+      0,
+      1,
+      1,
+      0
+    ],
+    "measurement": "full mega_moe_impl PMU task, includes timer flush, excludes clock/sleep and host reset",
+    "hccl_int32_warmup_before_buffer": true
+  },
+  "environment": {
+    "soc": "Ascend950DT",
+    "cann": "9.3.0 B036",
+    "driver": "25.1.rc5",
+    "firmware": "9.2.0.105.200"
+  },
+  "correctness": [
+    {
+      "rank": 0,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 1,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 2,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 3,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 4,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 5,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 6,
+      "shape_seed_pairs": 12,
+      "passed": true
+    },
+    {
+      "rank": 7,
+      "shape_seed_pairs": 12,
+      "passed": true
+    }
+  ],
+  "timer_trace_count": 144,
+  "preflight": {
+    "exit": 0,
+    "busy": [],
+    "idle": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "safe": true
+  },
+  "postflight": {
+    "exit": 0,
+    "busy": [],
+    "idle": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "safe": true
+  },
+  "locks_released": true,
+  "shared_environment": true,
+  "foreign_observations": [
+    {
+      "time": 1796737147.740552,
+      "devices": [
+        "4"
+      ],
+      "kind": "kernel_eval"
+    },
+    {
+      "time": 1796737179.0043159,
+      "devices": [
+        "4"
+      ],
+      "kind": "kernel_eval"
+    },
+    {
+      "time": 1796737360.976521,
+      "devices": [
+        "4"
+      ],
+      "kind": "kernel_eval"
+    }
+  ],
+  "storage": {
+    "experiment": 1645768704,
+    "formal_results": 1385402368,
+    "native_build": 8192000,
+    "shared_available_bytes": 310447570681856
+  },
+  "run": "abba-20261208-213247"
+}
