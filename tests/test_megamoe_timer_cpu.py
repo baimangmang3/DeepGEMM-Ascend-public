@@ -41,6 +41,8 @@ class Raw:
         self.data[offset], self.data[offset + 1] = start, end
         if family in timer.WORK_FAMILIES:
             tag = timer.WORK_TAG_BASE + (lane // 3) * timer.WORK_TAGS_PER_CORE + timer.WORK_FAMILIES.index(family) * timer.MAX_DYNAMIC_ITER
+            if lane % 3 == 1:
+                tag = timer.V8_BUFFER_SIZE + ((lane // 3) * 2 + timer.WORK_FAMILIES.index(family) - 1) * timer.MAX_DYNAMIC_ITER
             self.data[tag] = tile | n << 24 | rows << 40 | phase << 50 | pairs << 52 | int(urma) << 56
         if family in timer.TAG_FAMILIES:
             tag = timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + timer.TAG_FAMILIES.index(family) * timer.MAX_TAGGED_ITER
@@ -48,6 +50,16 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_dual_aiv_tile_tags_and_shared_input_expansion(self):
+        raw = Raw()
+        raw.event(1, 'AIV_SWIGLU_TILE', 2100, 2300, tile=4, rows=128, n=3)
+        raw.event(2, 'AIV_SWIGLU_TILE', 2120, 2270, tile=4, rows=32, n=3)
+        raw.event(2, 'AIV_GMM1_PROLOGUE_ISSUE', 1200, 1500)
+        _, events = timer._decode(raw, 0)
+        halves = [(e[2], e[-1]['rows']) for e in events if e[3] == 'AIV_SWIGLU_TILE']
+        self.assertEqual(halves, [('AIV0', 128), ('AIV1', 32)])
+        self.assertTrue(any(e[3] == 'AIV_SHARED_INPUT_EXPAND' for e in events))
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace
