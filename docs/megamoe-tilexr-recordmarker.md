@@ -54,7 +54,7 @@ export_trace(timer.cpu().numpy(), output_dir, rank=rank)
 
 ## 验证边界
 
-CPU 检查覆盖事件流配对、跨 65536 条边界、路由/完成标签、旧格式、异常 trace 和 timer-off；真实 SDK 头可由 CPU stub 编译执行。这些检查不能证明 AICore 指令可见性、设备端正确性或性能。实机测试保持暂停，尚未取得本分支 NPU 测试结果。
+CPU 检查覆盖事件流配对、跨 65536 条边界、路由/完成标签、旧格式、异常 trace 和 timer-off；真实 SDK 头可由 CPU stub 编译执行。这些检查不能单独证明 AICore 指令可见性、设备端正确性或性能。另见下方八卡小负载验证。
 
 本次代码验证：
 
@@ -63,4 +63,16 @@ CPU 检查覆盖事件流配对、跨 65536 条边界、路由/完成标签、�
 - C++ 写出的 buffer 经 Python 解码得到 32864 个区间，与 `96 + 4 × 8192` 一致。
 - PyTorch CPU buffer 的 descriptor 地址、布局和 `reset_timer()` 保留行为通过。
 - CANN 9.3.0 B036、`dav-3510`：实际 `mega_moe_impl` 的 EP64/LL1 实例，MTE/URMA × timer0/1 × BS32/1024，共 8 组 AICore 编译全部通过。
-- 未运行 NPU 算子，未重新构建完整 native wheel，未测量 timer 开销。
+- 使用真实 DeepJIT Parser 的 C++20 检查通过，覆盖所有传递头及条件分支内的 include；避免直接 AICore 编译通过但 JIT 依赖扫描失败。
+- 完整 native 扩展已构建；尚未打包 wheel。
+
+### 单机八卡 BS32 验证
+
+固定代码候选 `184bb5a6e97669dfd5ad702a49f355cf7888bfbb`，运行 `smoke-20261208-210527`。单机 8 张 Ascend950DT、H/I=5120/2304、E384/topk6/shared1、balanced、LL1、BF16 输出，clock 开启、提前量 200000 us；EP8 的原 auto 策略选择 MTE，未切换通信后端。
+
+- 8/8 ranks、输入 seed 0/1：timer-off/on 输出逐位一致，输出全部有限；专家计数与独立 bincount + all-reduce 结果一致。
+- 8/8 ranks 成功导出 v9 CSV/JSON；每 rank 11394～11523 个区间，全部通过时间范围、配对、标签和 clock 验证。
+- 该轮退出 0，前后 8/8 卡空闲，资源锁已释放。
+- 对照证明 timer 接入保持该小负载的输出不变；本轮没有调用独立 DeepEP 数值参考，不能将此描述为独立数学参考验证。
+
+正式 BS32～1024、timer 0/1 的 ABBA 性能对比尚未完成；受其他八卡测试占用干扰的尝试不计为有效性能结果，不能据小负载 trace 推断开销。
