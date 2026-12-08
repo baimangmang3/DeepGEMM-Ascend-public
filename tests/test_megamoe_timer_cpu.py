@@ -212,7 +212,7 @@ class TimerTests(unittest.TestCase):
         raw.event(2, 'AIV_SWIGLU_TILE', 3300, 3700, tile=6, n=13, rows=256)
         raw.event(2, 'AIV_SHARED_SWIGLU_TILE', 1700, 2000, tile=0, n=1, rows=17)
         raw.event(2, 'AIV1_SCHED_POLL', 2150, 3050)
-        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 5100, tile=4, phase=2, rows=3, urma=True)
+        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 5100, tile=4, phase=2, rows=3)
         with TemporaryDirectory() as directory:
             count = timer.export_trace(raw, directory, 12)
             stem = Path(directory) / 'rank0012_timer'
@@ -242,7 +242,49 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(by_name['AIV_SWIGLU_TILE_0']['args']['n_block'], 13)
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
         combine = by_name['AIV_COMBINE_BLOCK_0']
-        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
+        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'MTE3'))
+
+    def test_two_doorbells_then_one_cq_wait(self):
+        raw = Raw()
+        raw.event(0, 'AIC_GMM2_WAIT', 1300, 1400)
+        raw.event(2, 'AIV_COMBINE_BLOCK', 1500, 2200, count=2, tile=3, rows=7, urma=True)
+        slot = len(timer.FIXED_NAMES) + timer.DYNAMIC_NAMES.index('AIV_COMBINE_BLOCK') * timer.MAX_DYNAMIC_ITER
+        base = 2 * timer.COUNTERS_PER_CORE + 2 * (slot + 1)
+        raw.data[base], raw.data[base + 1] = 2300, 3200
+        raw.data[timer.WORK_TAG_BASE + 3 * timer.MAX_DYNAMIC_ITER + 1] = 4 | 14 << 40 | 1 << 56
+        raw.event(2, 'AIC_GMM2_WAIT', 3350, 4100)  # v9 AIV1 CQ slot
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            stem = Path(directory) / 'rank0000_timer'
+            trace = json.loads(stem.with_suffix('.json').read_text())
+            with stem.with_suffix('.csv').open(newline='') as f:
+                rows = list(csv.DictReader(f))
+        self.assertEqual(trace['metadata']['timer_protocol'], 9)
+        events = sorted((e for e in trace['traceEvents'] if e['ph'] == 'X'), key=lambda e: e['ts'])
+        self.assertEqual([(e['name'], e['tid'], e['ts'], e['dur']) for e in events],
+                         [('AIV_COMBINE_URMA_SEND_0', 4, .5, .7),
+                          ('AIV_COMBINE_URMA_SEND_1', 4, 1.3, .9),
+                          ('AIV_COMBINE_CQE_WAIT_0', 5, 2.35, .75)])
+        self.assertEqual([e['args']['rows'] for e in events[:2]], [7, 14])
+        for e in events[:2]:
+            self.assertEqual(e['args']['end_event'], 'SQ_DOORBELL')
+            self.assertNotIn('completion', e['args'])
+        self.assertEqual(events[-1]['cat'], 'native_wait')
+        self.assertEqual([r['lane'] for r in rows if r['family'] == 'AIC_GMM2_WAIT'], ['AIC'])
+        self.assertEqual([r['start_cycle'] for r in rows if r['family'] == timer.CQE_WAIT], ['3350'])
+
+    def test_v8_keeps_urma_completion(self):
+        raw = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 8
+        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 5100, tile=4, phase=2, rows=3, urma=True)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        self.assertEqual(trace['metadata']['timer_protocol'], 8)
+        event, = [e for e in trace['traceEvents'] if e['ph'] == 'X']
+        self.assertEqual((event['name'], event['tid'], event['args']['completion']),
+                         ('AIV_COMBINE_BLOCK_0', 9, 'CQ+MTE3'))
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
         class Legacy(Raw):

@@ -43,11 +43,16 @@ int main() {
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 0);
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 8, 0, 1, 2);
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
-    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
+    sender.complete(AIV_COMBINE_URMA_SEND, cycle, 3, 4, 0, 1, 0, true);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    sender.finish(AIV_COMBINE_CQE_WAIT, sender.begin(AIV_COMBINE_CQE_WAIT));
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
+    assert(data[counts + AIV_COMBINE_CQE_WAIT] == 1);
+    assert(data[N_TIMING_COUNTER + AIC_GMM2_WAIT] == 0);
+    const auto cq = 2 * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + AIV_COMBINE_CQE_WAIT * MAX_DYNAMIC_ITER);
+    assert(data[cq] > 0 && data[cq] < data[cq + 1]);
     assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
     assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));
     const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;

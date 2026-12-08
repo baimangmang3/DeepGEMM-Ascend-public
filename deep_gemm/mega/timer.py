@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -45,7 +45,11 @@ CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
 TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
+URMA_SEND = 'AIV_COMBINE_URMA_SEND'
+CQE_WAIT = 'AIV_COMBINE_CQE_WAIT'
+URMA_TRACKS = TRACKS[:-1] + ('AIV_1_Combine_Send', 'AIV_1_Combine_CQE_Wait')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
+WORK_TRACK.update({URMA_SEND: 4, CQE_WAIT: 5})
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -60,7 +64,7 @@ def allocate_timer(device):
 def category(family):
     if family in WORK_FAMILIES:
         return 'completion'
-    if family.endswith('_ISSUE'):
+    if family == URMA_SEND or family.endswith('_ISSUE'):
         return 'issue'
     if family.endswith('_WAIT'):
         return 'native_wait'
@@ -71,7 +75,7 @@ def category(family):
     return 'scalar_envelope'
 
 
-def _work_tag(raw, core, family, index):
+def _work_tag(raw, core, family, index, protocol):
     pos = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE + WORK_FAMILIES.index(family) * MAX_DYNAMIC_ITER + index
     tag = int(raw[pos])
     block, n = tag & 0xffffff, (tag >> 24) & 0xffff
@@ -86,6 +90,8 @@ def _work_tag(raw, core, family, index):
         args['pass_id'] = phase
         if family == 'AIV_DISPATCH_BLOCK':
             args['dispatch_pairs'] = pairs
+        elif urma and protocol >= 9:
+            args['end_event'] = 'SQ_DOORBELL'
         else:
             args['completion'] = 'CQ+MTE3' if urma else 'MTE3'
     return args
@@ -95,7 +101,9 @@ def _decode(raw, rank):
     if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else int(raw[VERSION_OFFSET])
+    if protocol not in (8, TIMER_PROTOCOL_VERSION) and not legacy:
+        raise ValueError(f'rank {rank}: unexpected timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -132,7 +140,9 @@ def _decode(raw, rank):
             tile, rows = None, None
             args = {}
             if family in WORK_FAMILIES:
-                args = _work_tag(raw, core, family, index)
+                args = _work_tag(raw, core, family, index, protocol)
+                if family == 'AIV_COMBINE_BLOCK' and 'end_event' in args:
+                    family = URMA_SEND
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
                 if family == 'AIV_DISPATCH_BLOCK':
@@ -149,6 +159,9 @@ def _decode(raw, rank):
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
         for event_type, family in enumerate(dynamic):
+            # v9 shares the AIC-only wait slot with CQ polling on AIV1.
+            if protocol >= 9 and lane_idx == 2 and family == 'AIC_GMM2_WAIT':
+                family = CQE_WAIT
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f'rank {rank} lane {lane}: {family} count {count} exceeds capacity '
@@ -183,6 +196,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
         details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')
+        if protocol >= 9:
+            details += ('end_event',)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:
@@ -191,9 +206,10 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
-        for lane in range(N_CORE_COUNT // len(LANES) * len(TRACKS)):
-            core, lane_idx = divmod(lane, len(TRACKS))
-            label = TRACKS[lane_idx]
+        tracks = URMA_TRACKS if any(e[3] in (URMA_SEND, CQE_WAIT) for e in events) else TRACKS
+        for lane in range(N_CORE_COUNT // len(LANES) * len(tracks)):
+            core, lane_idx = divmod(lane, len(tracks))
+            label = tracks[lane_idx]
             for name, args in (('thread_name', {'name': f'group_{core:02d}_{label}'}),
                                ('thread_sort_index', {'sort_index': lane})):
                 if lane or name != 'thread_name':
@@ -205,7 +221,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             if track is None:
                 continue
             name = family if index < 0 else f'{family}_{index}'
-            tid = core * len(TRACKS) + track
+            tid = core * len(tracks) + track
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
@@ -249,7 +265,7 @@ def main():
     args = parser.parse_args()
     size = args.raw.stat().st_size
     if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

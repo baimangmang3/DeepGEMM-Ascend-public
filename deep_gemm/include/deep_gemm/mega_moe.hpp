@@ -888,9 +888,23 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
     const uint32_t initial_urma_completions = jetty_state->completions;
+    // An SQ batch may span several M-blocks. Keep the first Combine row's
+    // timestamp locally until a real doorbell is issued. Never flush for tracing.
+    int64_t send_start = 0;
+    uint32_t send_block = 0, send_pass = 0;
     const auto retire_urma = [&]() __aicore__ {
+        uint32_t cq_index = MAX_DYNAMIC_ITER;
+        if constexpr (kTimer) {
+            if (jetty_state->completed != jetty_state->completions)
+                cq_index = timer.begin(AIV_COMBINE_CQE_WAIT);
+        }
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        if constexpr (kTimer) {
+            if (cq_index < MAX_DYNAMIC_ITER)
+                timer.finish(AIV_COMBINE_CQE_WAIT, cq_index);
+            send_start = 0;
+        }
         jetty_state->start_head = jetty_state->head;
     };
     const auto submit_urma = [&]() __aicore__ {
@@ -903,11 +917,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else {
             jetty.checkpoint_last_write();
         }
+        const uint32_t write_rows = jetty.num_written_wqes;
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         jetty.commit();
+        if constexpr (kTimer) {
+            timer.complete(AIV_COMBINE_URMA_SEND, send_start, send_block, write_rows,
+                           0, send_pass, 0, true);
+            send_start = 0;
+        }
     };
 #endif
 
@@ -964,9 +984,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
-    int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
-    uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
-    bool combine_has_urma = false;
+    int64_t dispatch_start = 0, swiglu_start = 0;
+    uint32_t dispatch_rows = 0, dispatch_pairs = 0;
+#if !DEEP_GEMM_COMBINE_URMA
+    int64_t combine_start = 0;
+    uint32_t combine_rows = 0;
+#endif
     const auto wait_for_stores = []() __aicore__ {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -1356,8 +1379,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             if constexpr (kTimer) {
+#if DEEP_GEMM_COMBINE_URMA
+                if (send_start == 0) {
+                    send_start = asc_get_system_cycle();
+                    send_block = pool_block_idx;
+                    send_pass = v4_mixed ? v4_pass : 0;
+                }
+#else
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
+#endif
             }
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
@@ -1370,12 +1401,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
-                if constexpr (kTimer)
-                    combine_has_urma = true;
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
+                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
                         retire_urma();
+                        // Credit recovery belongs to CQ wait, not the next send.
+                        if constexpr (kTimer) {
+                            send_start = asc_get_system_cycle();
+                            send_block = pool_block_idx;
+                            send_pass = v4_mixed ? v4_pass : 0;
+                        }
+                    }
                     jetty.begin_stage(jetty_state->head);
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
@@ -1406,22 +1442,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
+#if !DEEP_GEMM_COMBINE_URMA
             if constexpr (kTimer) {
                 if (combine_rows != 0) {
-#if DEEP_GEMM_COMBINE_URMA
-                    // A descriptor DMA does not imply remote WRITE completion.
-                    if (combine_has_urma) {
-                        submit_urma();
-                        retire_urma();
-                    }
-#endif
                     wait_for_stores();
                     timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
-                                   0, v4_mixed ? v4_pass : 0, 0, combine_has_urma);
+                                   0, v4_mixed ? v4_pass : 0);
                     combine_rows = 0;
-                    combine_has_urma = false;
                 }
             }
+#endif
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
 

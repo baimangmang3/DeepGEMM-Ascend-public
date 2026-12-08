@@ -1,8 +1,9 @@
 #pragma once
 
 namespace AscendTimer {
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 8;
+// v9 preserves the v8 buffer layout. On AIV1 the URMA-tagged Combine slot
+// records a WRITE batch through its SQ doorbell, not a completed M-block.
+constexpr int TIMER_PROTOCOL_VERSION = 9;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -34,6 +35,9 @@ enum DynamicTimingType {
     AIV1_SCHED_POLL,
     DYNAMIC_TYPE_COUNT_ENUM
 };
+// AIC and AIV1 have disjoint counter banks. Reuse an AIC-only slot on AIV1.
+constexpr DynamicTimingType AIV_COMBINE_CQE_WAIT = AIC_GMM2_WAIT;
+constexpr DynamicTimingType AIV_COMBINE_URMA_SEND = AIV_COMBINE_BLOCK;
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
 // counts on overflow so the host rejects partial traces (e.g. skewed routing).
 constexpr int MAX_DYNAMIC_ITER = 8192;
