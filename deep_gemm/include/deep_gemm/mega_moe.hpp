@@ -963,6 +963,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
+    // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
+    int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
+    uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
+    bool combine_has_urma = false;
+    const auto wait_for_stores = []() __aicore__ {
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+    };
     const auto next_src_row = [&](uint32_t current) __aicore__ {
         const uint32_t next = current + pull.src_m_step;
         return next < pull.src_count ? next : next - pull.src_count;
@@ -1099,7 +1107,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_stride = rows == 2 ? kNumAICores : 1;
             pull.stage_idx = (stage_idx + rows) % kNumPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
-            const auto trace = timer.begin(AIV_DISPATCH_ISSUE);
+            if constexpr (kTimer) {
+                if (dispatch_rows == 0)
+                    dispatch_start = asc_get_system_cycle();
+                dispatch_rows += rows;
+                dispatch_pairs += rows == 2;
+            }
             copy_gm_to_ub(ub_pull_token[stage_idx],
                           kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
                           rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
@@ -1132,8 +1145,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             store_route(pool_m_idx, token_metadata);
             if (rows == 2)
                 store_route(pool_m_idx + kNumAICores, second_metadata);
-            timer.finish(AIV_DISPATCH_ISSUE, trace);
-            timer.annotate(AIV_DISPATCH_ISSUE, trace, pull.pool_block_idx, rows);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -1142,6 +1153,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
                 timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
+            }
+            if constexpr (kTimer) {
+                if (dispatch_rows != 0) {
+                    wait_for_stores();
+                    timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows,
+                                   0, v4_mixed ? v4_pass : 0, dispatch_pairs);
+                    dispatch_rows = dispatch_pairs = 0;
+                }
             }
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
@@ -1217,13 +1236,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
-            // Load route weights and wait for FIX
-            // The Linear1 wait runs on V; this interval records Scalar issue only.
-            TimerScope<kTimer> trace(timer, is_shared ? AIV_SHARED_SWIGLU_ISSUE : AIV_SWIGLU_ISSUE);
+            // One tile can span multiple STORE_BLOCK_M stages. Start at its first payload issue.
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+                if constexpr (kTimer) {
+                    if (stage_idx == 0)
+                        swiglu_start = asc_get_system_cycle();
+                }
                 copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
                               stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
@@ -1237,6 +1258,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
             if (is_shared) {
+                if constexpr (kTimer) {
+                    if (stage_idx == 0)
+                        swiglu_start = asc_get_system_cycle();
+                }
                 vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
                 vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
@@ -1268,6 +1293,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             if (epi.m_idx_in_block != epi.valid_m)
                 return;
+            if constexpr (kTimer) {
+                wait_for_stores();
+                timer.complete(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE,
+                               swiglu_start, pool_block_idx, epi.valid_m, n_block_idx);
+            }
             epi.m_idx_in_block = 0;
         }
 
@@ -1325,7 +1355,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            TimerScope<kTimer> trace(timer, AIV_COMBINE_ISSUE);
+            if constexpr (kTimer) {
+                if (combine_rows++ == 0)
+                    combine_start = asc_get_system_cycle();
+            }
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
@@ -1337,6 +1370,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
+                if constexpr (kTimer)
+                    combine_has_urma = true;
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
@@ -1371,6 +1406,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
+            if constexpr (kTimer) {
+                if (combine_rows != 0) {
+#if DEEP_GEMM_COMBINE_URMA
+                    // A descriptor DMA does not imply remote WRITE completion.
+                    if (combine_has_urma) {
+                        submit_urma();
+                        retire_urma();
+                    }
+#endif
+                    wait_for_stores();
+                    timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
+                                   0, v4_mixed ? v4_pass : 0, 0, combine_has_urma);
+                    combine_rows = 0;
+                    combine_has_urma = false;
+                }
+            }
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
 

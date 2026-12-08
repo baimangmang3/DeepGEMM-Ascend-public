@@ -1,4 +1,4 @@
-"""Region X: Flash EP64 Combine URMA with a BF16 check and one v4 performance window."""
+"""Region X: Flash EP64 Combine URMA with a BF16 check and one v8 trace window."""
 
 import argparse
 import csv
@@ -20,7 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 4
+WARMUP, SAMPLES, TIMER = 10, 20, 8
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -62,7 +62,7 @@ def checked_wheel(tests, wheel):
     built = (wheel.parent / "commit.txt").read_text().strip()
     need(len(built) == 40 and all(c in "0123456789abcdef" for c in built) and
          (wheel.parent / "wheel.sha256").read_text().split() == [wheel_hash, wheel.name],
-         "Invalid v4 wheel build receipt")
+         "Invalid wheel build receipt")
     if built != head:
         git = ["git", "-C", str(tests.parent)]
         runner_files = ("README.md", "tests/dispatch_pair_ep64_x.md", "tests/POD_UNION_4X4.md",
@@ -71,7 +71,7 @@ def checked_wheel(tests, wheel):
         need(sp.run([*git, "merge-base", "--is-ancestor", built, head]).returncode == 0 and
              sp.run([*git, "diff", "--quiet", built, head, "--", ".",
                      *(f":(exclude){name}" for name in runner_files)]).returncode == 0,
-             "The wheel came from different build/kernel sources; rebuild the v4 candidate")
+             "The wheel came from different build/kernel sources; rebuild the current candidate")
     with ZipFile(wheel) as archive:
         members = {f"deep_gemm/{name}": sha(tests.parent / "deep_gemm" / name) for name in SOURCE_PATHS}
         native, = [name for name in archive.namelist()
@@ -262,7 +262,7 @@ def rank_worker(local_rank, run, package, out):
     cfg = read(run / "manifest.json")
     need(Path(ds.__file__).resolve().parent == package / "deep_gemm" and
          Path(ds._C.__file__).resolve() == package / cfg["native"] and TIMER_PROTOCOL_VERSION == TIMER,
-         "Worker did not load the pinned v4 candidate package")
+         "Worker did not load the pinned v8 candidate package")
     torch.set_num_threads(1)
     rank, world, group = init_dist(local_rank, LOCAL)
     need(world == NODES * LOCAL, f"Expected EP64, got EP{world}")
@@ -283,7 +283,7 @@ def rank_worker(local_rank, run, package, out):
                 dest = out / case_name(bs, routing)
                 if rank == 0:
                     print(f"{dest.name}: union_sync={union_sync or 'off'}, warmup={WARMUP}, "
-                          f"perf={SAMPLES} timer-off, single v4 trace after perf",
+                          f"perf={SAMPLES} timer-off, single v8 trace after perf",
                           flush=True)
                 profile = dest / f"profile_{rank:04d}"
                 profile.mkdir(parents=True)
@@ -404,15 +404,22 @@ def audit(run):
             ctp_rows += sum(owner_rows)
             trace = read(root / f"{name}_timer.json")
             events = [e for e in trace["traceEvents"] if e["ph"] in ("X", "i")]
-            need(trace["metadata"]["timer_protocol"] == TIMER and len(events) == perf["trace_events"] >= 96 and
+            metadata = trace["metadata"]
+            protocol = metadata["timer_protocol"]
+            expected_visible = metadata.get("visible_event_count", perf["trace_events"])
+            need(protocol in (4, TIMER) and len(events) == expected_visible and
                  all(e["pid"] == rank for e in events), f"Invalid trace: {case} rank {rank}")
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:
                 csv_events = list(csv.DictReader(stream))
-            need(len(csv_events) == len(events), f"Invalid cycle CSV: {case} rank {rank}")
-            pairs = sum(e["family"] == "AIV_DISPATCH_ISSUE" and e["dispatch_rows"] == "2" for e in csv_events)
-            need(pairs == sum(e["name"].startswith("AIV_DISPATCH_ISSUE_") and
-                             e.get("args", {}).get("dispatch_rows") == 2 for e in events),
-                 f"Dispatch tag mismatch: {case} rank {rank}")
+            need(len(csv_events) == perf["trace_events"] >= 96, f"Invalid cycle CSV: {case} rank {rank}")
+            if protocol == 4:
+                pairs = sum(e["family"] == "AIV_DISPATCH_ISSUE" and e["dispatch_rows"] == "2" for e in csv_events)
+                visible_pairs = sum(e["name"].startswith("AIV_DISPATCH_ISSUE_") and
+                                    e.get("args", {}).get("dispatch_rows") == 2 for e in events)
+            else:
+                pairs = sum(int(e["dispatch_pairs"]) for e in csv_events if e["family"] == "AIV_DISPATCH_BLOCK")
+                visible_pairs = sum(e["args"]["dispatch_pairs"] for e in events if e["name"].startswith("AIV_DISPATCH_BLOCK_"))
+            need(pairs == visible_pairs, f"Dispatch tag mismatch: {case} rank {rank}")
             pair_count += pairs
         columns = list(zip(*rows))
         result[case] = dict(rank_min_mean_us=statistics.mean(map(min, columns)),

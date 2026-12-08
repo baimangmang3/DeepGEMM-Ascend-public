@@ -85,6 +85,15 @@ class TestDispatchPairRun(unittest.TestCase):
             self.assertEqual(result["bs1024_balanced"]["rank_max_mean_us"], 163)
             self.assertEqual(result["bs1024_balanced"]["tagged_dispatch_pairs"], 1)
             self.assertEqual(result["bs1024_balanced"]["ctp_rows"], 344064)
+            # A v8 block can include multiple paired copies. WAIT rows stay in the CSV.
+            timer_path = Path(f"{prefix}_timer.json")
+            trace = dict(metadata={"timer_protocol": 8, "raw_event_count": 97, "visible_event_count": 1},
+                         traceEvents=[{"ph": "X", "name": "AIV_DISPATCH_BLOCK_0", "pid": rank,
+                                       "args": {"dispatch_pairs": 3}}])
+            timer_path.write_text(json.dumps(trace))
+            trace_csv.write_text("family,dispatch_pairs\n" + "AIC_GMM1_WAIT,\n" * 96 +
+                                 "AIV_DISPATCH_BLOCK,3\n")
+            self.assertEqual(runner.audit(root)[runner.case_name(bs, routing)]["tagged_dispatch_pairs"], 4)
             receipt = runner.read(validation)
             receipt["ctp_rows"][0] -= 1
             validation.write_text(json.dumps(receipt))

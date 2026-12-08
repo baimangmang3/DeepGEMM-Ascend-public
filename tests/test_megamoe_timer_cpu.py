@@ -33,12 +33,15 @@ class Raw:
     def __getitem__(self, index):
         return self.data.get(index, 0)
 
-    def event(self, lane, family, start, end, count=1, tile=0, rows=1):
+    def event(self, lane, family, start, end, count=1, tile=0, rows=1, n=0, phase=0, pairs=0, urma=False):
         event_type = timer.DYNAMIC_NAMES.index(family)
         count_idx = timer.N_TIMING_COUNTER + lane * timer.DYNAMIC_ITER_PER_CORE + event_type
         self.data[count_idx] = count
         offset = lane * timer.COUNTERS_PER_CORE + (len(timer.FIXED_NAMES) + event_type * timer.MAX_DYNAMIC_ITER) * 2
         self.data[offset], self.data[offset + 1] = start, end
+        if family in timer.WORK_FAMILIES:
+            tag = timer.WORK_TAG_BASE + (lane // 3) * timer.WORK_TAGS_PER_CORE + timer.WORK_FAMILIES.index(family) * timer.MAX_DYNAMIC_ITER
+            self.data[tag] = tile | n << 24 | rows << 40 | phase << 50 | pairs << 52 | int(urma) << 56
         if family in timer.TAG_FAMILIES:
             tag = timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + timer.TAG_FAMILIES.index(family) * timer.MAX_TAGGED_ITER
             self.data[tag] = (tile + 1) * 2 + rows - 1
@@ -155,12 +158,12 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], 4)
+        self.assertEqual(trace['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
 
-    def test_runner_accepts_v4_trace_with_clock_alignment(self):
+    def test_runner_accepts_trace_with_clock_alignment(self):
         from types import SimpleNamespace
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         runner_spec = importlib.util.spec_from_file_location('ep64_v4', runner_path)
@@ -200,34 +203,64 @@ class TimerTests(unittest.TestCase):
     def test_export_preserves_lanes_ranges_and_event_kinds(self):
         raw = Raw()
         raw.event(0, 'AIC_SHARED_GMM1_ISSUE', 1500, 2000)
+        raw.event(0, 'AIC_GMM1_WAIT', 1100, 1200)
+        raw.event(3, 'AIC_GMM2_WAIT', 1200, 1500)
+        raw.data[4], raw.data[5] = 1050, 1100  # Fixed AIC_METADATA_WAIT.
         raw.event(1, 'AIV_GMM1_PROLOGUE_ISSUE', 2000, 3200)
         raw.event(2, 'AIV_SHARED_GMM2_WAIT', 4500, 5000)
-        raw.event(2, 'AIV_DISPATCH_ISSUE', 3250, 3400, tile=7, rows=2)
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 3250, 3900, tile=7, rows=8, pairs=2)
+        raw.event(2, 'AIV_SWIGLU_TILE', 3300, 3700, tile=6, n=13, rows=256)
+        raw.event(2, 'AIV_SHARED_SWIGLU_TILE', 1700, 2000, tile=0, n=1, rows=17)
         raw.event(2, 'AIV1_SCHED_POLL', 2150, 3050)
+        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 5100, tile=4, phase=2, rows=3, urma=True)
         with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(raw, directory, 12), 101)
+            count = timer.export_trace(raw, directory, 12)
             stem = Path(directory) / 'rank0012_timer'
             result = json.loads(stem.with_suffix('.json').read_text())
-            self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
-            tracks = [event for event in result['traceEvents'] if event['name'] == 'thread_name']
-            self.assertEqual([event['tid'] for event in tracks], list(range(timer.N_CORE_COUNT)))
-            self.assertEqual([event['args']['name'] for event in tracks[:3]],
-                             ['group_00_AIC_0', 'group_00_AIV_0', 'group_00_AIV_1'])
-            track_order = [event for event in result['traceEvents'] if event['name'] == 'thread_sort_index']
-            self.assertEqual([event['args']['sort_index'] for event in track_order], list(range(timer.N_CORE_COUNT)))
-            self.assertEqual(result['metadata']['kernel_span_us'], 5)
-            by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] in ('X', 'i')}
-            wait = by_name['AIV_SHARED_GMM2_WAIT_0']
-            self.assertEqual((wait['cat'], wait['tid'], wait['ts'], wait['dur']), ('native_wait', 2, 3.5, .5))
-            self.assertEqual(by_name['AIC_SHARED_GMM1_ISSUE_0']['cat'], 'issue')
-            self.assertEqual(by_name['AIV_DISPATCH_ISSUE_0']['args'], {'routed_tile': 7, 'dispatch_rows': 2})
-            poll = by_name['AIV1_SCHED_POLL_0']
-            self.assertEqual((poll['ph'], poll['s'], poll['cat'], poll['tid'], poll['ts'], poll['args']['duration_us']),
-                             ('i', 't', 'poll_envelope', 2, 1.15, 0.9))
             with stem.with_suffix('.csv').open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
-            self.assertIn(('AIV0', '2000', '3200'),
-                          {(r['lane'], r['start_cycle'], r['end_cycle']) for r in rows})
+        self.assertEqual(count, len(rows))
+        self.assertEqual(result['metadata']['raw_event_count'], count)
+        self.assertEqual(result['metadata']['kernel_span_us'], 5)
+        tracks = [e for e in result['traceEvents'] if e['name'] == 'thread_name']
+        self.assertEqual([e['tid'] for e in tracks], list(range(160)))
+        self.assertEqual([e['args']['name'] for e in tracks[:5]],
+                         ['group_00_AIC_0', 'group_00_AIV_0', 'group_00_AIV_1_Dispatch',
+                          'group_00_AIV_1_SwiGLU', 'group_00_AIV_1_Combine'])
+        order = [e['args']['sort_index'] for e in result['traceEvents'] if e['name'] == 'thread_sort_index']
+        self.assertEqual(order, list(range(160)))
+        events = [e for e in result['traceEvents'] if e['ph'] in ('X', 'i')]
+        self.assertEqual(result['metadata']['visible_event_count'], len(events))
+        self.assertFalse(any('_WAIT' in e['name'] for e in events if e['tid'] % 5 == 0))
+        self.assertEqual({r['family'] for r in rows if r['lane'] == 'AIC' and r['family'].endswith('_WAIT')},
+                         {'AIC_METADATA_WAIT', 'AIC_GMM1_WAIT', 'AIC_GMM2_WAIT'})
+        by_name = {e['name']: e for e in events}
+        self.assertNotIn('AIV1_SCHED_POLL_0', by_name)
+        dispatch = by_name['AIV_DISPATCH_BLOCK_0']
+        self.assertEqual((dispatch['tid'], dispatch['ts'], dispatch['dur']), (2, 2.25, 0.65))
+        self.assertEqual((dispatch['args']['m_block'], dispatch['args']['dispatch_pairs']), (7, 2))
+        self.assertEqual(by_name['AIV_SWIGLU_TILE_0']['args']['n_block'], 13)
+        self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
+        combine = by_name['AIV_COMBINE_BLOCK_0']
+        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
+
+    def test_legacy_dispatch_keeps_issue_semantics(self):
+        class Legacy(Raw):
+            def __len__(self):
+                return timer.V4_BUFFER_SIZE
+        raw = Legacy()
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 4
+        raw.data[timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + 1] = 1
+        offset = 2 * timer.COUNTERS_PER_CORE + 2 * (len(timer.FIXED_NAMES) + timer.MAX_DYNAMIC_ITER)
+        raw.data[offset], raw.data[offset + 1] = 1200, 1600
+        raw.data[timer.N_TIMING_COUNT_END + 9 * timer.MAX_TAGGED_ITER] = 17
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            result = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        self.assertEqual(result['metadata']['timer_protocol'], 4)
+        issue = next(e for e in result['traceEvents'] if e['name'] == 'AIV_DISPATCH_ISSUE_0')
+        self.assertEqual((issue['tid'], issue['cat'], issue['args']['dispatch_rows']), (2, 'issue', 2))
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()
@@ -235,7 +268,7 @@ class TimerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timer version'):
             timer.decode(raw)
         raw.data[timer.VERSION_OFFSET] = timer.TIMER_PROTOCOL_VERSION
-        raw.event(2, 'AIV_DISPATCH_ISSUE', 1600, 1800, timer.MAX_DYNAMIC_ITER + 1)
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1600, 1800, timer.MAX_DYNAMIC_ITER + 1)
         with self.assertRaisesRegex(ValueError, 'truncated'):
             timer.decode(raw)
         with self.assertRaisesRegex(ValueError, 'int64 values'):
@@ -243,11 +276,11 @@ class TimerTests(unittest.TestCase):
 
     def test_wrong_lane_and_unpaired_events_are_rejected(self):
         raw = Raw()
-        raw.event(0, 'AIV_DISPATCH_ISSUE', 1600, 1800)
+        raw.event(0, 'AIV_DISPATCH_BLOCK', 1600, 1800)
         with self.assertRaisesRegex(ValueError, 'unexpected event'):
             timer.decode(raw)
         raw = Raw()
-        raw.event(2, 'AIV_DISPATCH_ISSUE', 1600, 0)
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1600, 0)
         with self.assertRaisesRegex(ValueError, 'invalid .* range'):
             timer.decode(raw)
 
