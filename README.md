@@ -69,6 +69,8 @@ settings (for example `set_num_sms`) and JIT cache entries. To configure just PO
 cache, set `DG_POD_JIT_CACHE_DIR` before import. An explicit `DG_JIT_CACHE_DIR` works
 as a common cache root. POD and upstream use distinct keys even in that directory.
 
+推理模型的替换位置、EP64 decode 启用 URMA V0/V5 的条件和示例见[模型接入指南](docs/megamoe-pod-inference.md)。
+
 ## Interfaces
 
 ### Kernel Interface
