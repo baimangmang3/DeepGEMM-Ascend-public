@@ -4,7 +4,7 @@
 #ifndef TILEXR_PROFILING_DETAIL_DEVICE_H
 #define TILEXR_PROFILING_DETAIL_DEVICE_H
 
-#include "../../types.h"
+#include <tilexr/profiling/types.h>
 
 #if defined(TILEXR_PROFILE_BASIC_C) && TILEXR_PROFILE_BASIC_C == 1
 #include <c_api/asc_simd.h>

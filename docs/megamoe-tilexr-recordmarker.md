@@ -48,7 +48,7 @@ export_trace(timer.cpu().numpy(), output_dir, rank=rank)
 
 ## SDK 来源
 
-随仓四个 SDK 头文件来自 DeepGEMM 历史提交 [`c6cd22e`](https://github.com/baimangmang3/DeepGEMM-Ascend-public/commit/c6cd22e2ea2ca73743d27bbeed977990bf36e30f)，保留原始内容。其中 `RecordAt(slot, eventId, timestamp)` 和 `Flush(DirectWriter&, recordCount)` 是该版本已有的扩展，不能视为已进入 TileXR 主仓；本接入只使用后者，不使用前者。
+随仓四个 SDK 头文件来自 DeepGEMM 历史提交 [`c6cd22e`](https://github.com/baimangmang3/DeepGEMM-Ascend-public/commit/c6cd22e2ea2ca73743d27bbeed977990bf36e30f)，仅将相对 include 规范为完整的 `<tilexr/profiling/...>` 路径，以适配 DeepJIT 的依赖扫描，记录实现保持不变。其中 `RecordAt(slot, eventId, timestamp)` 和 `Flush(DirectWriter&, recordCount)` 是该版本已有的扩展，不能视为已进入 TileXR 主仓；本接入只使用后者，不使用前者。
 
 保留 TileXR 版权及 [SDK 许可证](../deep_gemm/include/tilexr/LICENSE)，不改变 DeepGEMM 其余源码的许可证。
 
