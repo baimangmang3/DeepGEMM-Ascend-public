@@ -12,7 +12,7 @@
 #define TILEXR_PROFILE_GM __gm__
 #define TILEXR_PROFILE_AICORE 1
 #elif defined(__CCE__) && defined(__CCE_IS_AICORE__)
-#include "kernel_operator.h"
+#include <kernel_operator.h>
 #define TILEXR_PROFILE_DEVICE __attribute__((always_inline)) inline __aicore__
 #define TILEXR_PROFILE_GM __gm__
 #define TILEXR_PROFILE_AICORE 1
