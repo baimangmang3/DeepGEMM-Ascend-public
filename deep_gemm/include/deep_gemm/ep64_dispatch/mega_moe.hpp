@@ -113,7 +113,8 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutputRowEmpty{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
 #if DEEP_GEMM_COMBINE_URMA
-constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCombineDoorbellReady{6}, kCombineWqeDone{7};
+// Hcomm WriteNbi and commit use MTE3-to-S event 7 for Dispatch.
+constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCombineDoorbellReady{6}, kCombineWqeDone{5};
 constexpr uint32_t kCombineWqeRows = 64;
 #endif
 // Both AIVs notify AIC when their local workspace reads have retired
