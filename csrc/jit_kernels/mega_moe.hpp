@@ -89,10 +89,14 @@ static void __instantiate() {{
 static void launch_dispatch_urma(const MegaMoEArgs& args, const ep64_dispatch::layout::Workspace& workspace,
                                  uint64_t* channels, uint64_t* phase_trace, uint32_t phase_trace_capacity) {
     const auto& config = workspace.config;
+    const bool combine_urma_enabled = args.urma_channels != nullptr;
+    DJ_HOST_ASSERT(combine_urma_enabled == (args.urma_rows != nullptr),
+                   "Combine URMA requires both channels and a row counter");
     const bool trace_enabled = phase_trace != nullptr;
     const auto entry = trace_enabled ? "mega_moe_impl_trace" : "mega_moe_impl";
     const auto name = trace_enabled ? "mega_moe_dispatch_urma_trace" : "mega_moe_dispatch_urma";
     const auto code = std::format(R"(
+#define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/ep64_dispatch/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -100,6 +104,7 @@ static void __instantiate() {{
 }}
 
 )",
+        combine_urma_enabled ? 1 : 0,
         entry, config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         true, workspace.num_max_progress_blocks,
@@ -129,15 +134,22 @@ static void __instantiate() {{
         as_dispatch_weight(args.weights.l1), as_dispatch_weight(args.weights.l2),
         as_dispatch_weight(args.weights.shared_l1), as_dispatch_weight(args.weights.shared_l2)};
     const auto stream = get_current_npu_stream();
-    if (trace_enabled) {
-        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
-                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
-                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, phase_trace, phase_trace_capacity);
-    } else {
-        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
-                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
-                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps);
-    }
+    const auto launch = [&](auto... combine_args) {
+        if (trace_enabled) {
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                        args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
+                        args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps,
+                        combine_args..., phase_trace, phase_trace_capacity);
+        } else {
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                        args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
+                        args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, combine_args...);
+        }
+    };
+    if (combine_urma_enabled)
+        launch(args.urma_channels, args.urma_rows);
+    else
+        launch();
 }
 
 } // namespace deep_gemm

@@ -94,7 +94,6 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
-        DJ_HOST_ASSERT(not dispatch_urma_write, "Dispatch URMA requires MTE Combine");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
@@ -249,9 +248,9 @@ static void fp8_fp4_mega_moe(
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
     const bool dispatch = handle.dispatch_urma_write;
-    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and not combine_urma and
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and
                                    pod_union_sync == 0 and not timer.has_value()),
-                   "Dispatch URMA requires explicit low_latency=True, MTE Combine, POD Union disabled, and no MegaMoE timer");
+                   "Dispatch URMA requires explicit low_latency=True, POD Union disabled, and no MegaMoE timer");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
