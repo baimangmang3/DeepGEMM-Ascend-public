@@ -24,6 +24,7 @@ struct MegaMoEArgs {
     std::optional<bool> low_latency;
     int64_t* timer;
     void* urma_channels = nullptr;
+    bool urma_packed_peers_ready = false;
     int32_t* urma_rows = nullptr;
     std::function<void()> before_launch;
 };
@@ -46,8 +47,13 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    const bool packed_urma_peers = config.pod_union_m128 and config.num_ranks == 64 and
+        args.urma_channels != nullptr and deep_jit::get_env<bool>("DG_M128_PACKED_URMA_PEERS");
+    DJ_HOST_ASSERT(not packed_urma_peers or args.urma_packed_peers_ready,
+                   "Set DG_M128_PACKED_URMA_PEERS before prepare_combine_urma");
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_M128_PACKED_URMA_PEERS {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -55,7 +61,7 @@ static void __instantiate() {{
 }}
 
 )",
-        args.urma_channels != nullptr ? 1 : 0,
+        args.urma_channels != nullptr ? 1 : 0, packed_urma_peers ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

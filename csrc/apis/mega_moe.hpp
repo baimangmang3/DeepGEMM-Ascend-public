@@ -84,6 +84,8 @@ struct SymmBuffer {
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
         allocation->init_urma(kNumAICores, rank_hosts);
+        if (num_ranks == 64 and deep_jit::get_env<bool>("DG_M128_PACKED_URMA_PEERS"))
+            allocation->urma->prepare_packed_peers(num_ranks);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
@@ -280,6 +282,7 @@ static void fp8_fp4_mega_moe(
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
         .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_packed_peers_ready = combine_urma and handle.allocation->urma->packed_peers_ready(),
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
     });

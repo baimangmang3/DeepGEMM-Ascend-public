@@ -1,10 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -17,6 +19,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
+#include "../jit/jit.hpp"
 
 #define DG_HCOMM_CHECK(cmd) \
 do { \
@@ -34,6 +37,14 @@ struct UrmaChannels {
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
     void* device_channels = nullptr;
+
+private:
+    static constexpr uint32_t kPackedRanks = 64;
+    std::mutex packed_peers_mutex;
+    std::atomic<bool> packed_peers_initialized{false};
+
+public:
+    bool packed_peers_ready() const { return packed_peers_initialized.load(); }
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
@@ -235,8 +246,36 @@ struct UrmaChannels {
             }
         }
         const size_t num_table_bytes = table.size() * sizeof(ChannelHandle);
-        DJ_ACL_CHECK(aclrtMalloc(&device_channels, num_table_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        DJ_ACL_CHECK(aclrtMemcpy(device_channels, num_table_bytes, table.data(), num_table_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        const size_t packed_bytes = num_ranks == kPackedRanks ? num_lanes * num_ranks * sizeof(urma::Peer) : 0;
+        DJ_HOST_ASSERT(packed_bytes == 0 or (num_jetties == kNumAICores and num_table_bytes % 32 == 0));
+        const size_t allocation_bytes = num_table_bytes + packed_bytes;
+        DJ_ACL_CHECK(aclrtMalloc(&device_channels, allocation_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        DJ_ACL_CHECK(aclrtMemcpy(device_channels, allocation_bytes, table.data(), num_table_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+
+    void prepare_packed_peers(uint32_t num_ranks) {
+        DJ_HOST_ASSERT(num_ranks == kPackedRanks);
+        std::lock_guard lock(packed_peers_mutex);
+        if (packed_peers_initialized.load())
+            return;
+        constexpr size_t table_bytes = urma::combine_lane_table_offset(
+            urma::kCombineNumLanes, kNumAICores, kPackedRanks) * sizeof(uint64_t);
+        constexpr size_t packed_bytes = urma::kCombineNumLanes * kPackedRanks * sizeof(urma::Peer);
+        auto* packed = static_cast<uint8_t*>(device_channels) + table_bytes;
+        DJ_ACL_CHECK(aclrtMemset(packed, packed_bytes, 0, packed_bytes));
+
+        deep_jit::ascend::CompilerOptions options;
+        options.extra_bisheng_flags.emplace_back("-std=c++17");
+        const auto kernel = jit->compile("pack_combine_peers", R"(
+#include <deep_gemm/comm/urma.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&deep_gemm::urma::pack_combine_peers_impl<64>);
+}
+)", options);
+        const auto stream = c10_npu::getCurrentNPUStream();
+        jit->launch(kernel, {.stream = stream, .num_blocks = urma::kCombineNumLanes}, device_channels);
+        DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
+        packed_peers_initialized.store(true);
     }
 
     ~UrmaChannels() {

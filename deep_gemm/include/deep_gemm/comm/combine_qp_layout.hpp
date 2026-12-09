@@ -6,6 +6,11 @@ namespace deep_gemm::urma {
 
 constexpr uint32_t kCombineNumLanes = 2;
 
+struct Peer {
+    uint64_t tp_token, eid[2], token_value, base, size;
+};
+static_assert(sizeof(Peer) == 48);
+
 __aicore__ constexpr uint32_t combine_num_lanes(uint32_t num_ranks) {
     return num_ranks == 32 or num_ranks == 64 ? kCombineNumLanes : 1;
 }

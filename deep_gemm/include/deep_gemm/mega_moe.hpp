@@ -17,6 +17,10 @@
 #include <deep_gemm/comm/urma.hpp>
 #endif
 
+#ifndef DEEP_GEMM_M128_PACKED_URMA_PEERS
+#define DEEP_GEMM_M128_PACKED_URMA_PEERS 0
+#endif
+
 namespace deep_gemm::mega_moe {
 
 using layout::BLOCK_N;
@@ -899,7 +903,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= ub_ready_sentinel.addr);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
+    constexpr bool kPackedUrmaPeers = DEEP_GEMM_M128_PACKED_URMA_PEERS != 0 and
+        kConfig.pod_union_m128 and kConfig.num_ranks == 64;
+    jetty.template init<kPackedUrmaPeers>(urma_channels, core_idx);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;

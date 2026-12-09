@@ -12,9 +12,49 @@ constexpr uint32_t kNumWQEBBBytes = 64;
 constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
 
-struct Peer {
-    uint64_t tp_token, eid[2], token_value, base, size;
-};
+template <typename PeerPtr>
+__aicore__ inline void write_combine_peer(PeerPtr peer, uint64_t handle) {
+    if (handle == 0) {
+        peer->size = 0;
+        return;
+    }
+    const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(handle);
+    assert(channel->remoteBufferNum == 1);
+    const auto& remote = channel->remoteBufferAddr[0].bufferInfo.rma;
+    const auto& context = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
+    assert(remote.addr != 0 and remote.size != 0);
+    uint64_t eid_low = 0, eid_high = 0;
+    for (uint32_t byte = 0; byte < 8; ++byte) {
+        eid_low |= static_cast<uint64_t>(context.remoteEID[byte]) << (8 * byte);
+        eid_high |= static_cast<uint64_t>(context.remoteEID[byte + 8]) << (8 * byte);
+    }
+    peer->tp_token = static_cast<uint64_t>(context.tpID) | (1ULL << 24) |
+                     (static_cast<uint64_t>(remote.protectionInfo.memInfo.ub.tokenId) << 32);
+    peer->eid[0] = eid_low;
+    peer->eid[1] = eid_high;
+    peer->token_value = remote.protectionInfo.memInfo.ub.tokenValue;
+    peer->base = remote.addr;
+    peer->size = remote.size;
+}
+
+template <uint32_t kNumRanks>
+__aicore__ inline __gm__ Peer* packed_combine_peers(__gm__ uint64_t* channels, uint32_t lane) {
+    const uint32_t raw_entries = combine_lane_table_offset(combine_num_lanes(kNumRanks), kNumAICores, kNumRanks);
+    return reinterpret_cast<__gm__ Peer*>(channels + raw_entries) + lane * kNumRanks;
+}
+
+// The packed peer data is immutable for the lifetime of the channel allocation.
+template <uint32_t kNumRanks>
+__global__ __mix__(0, 1) void pack_combine_peers_impl(__gm__ uint64_t* channels) {
+    const uint32_t lane = static_cast<uint32_t>(block_idx);
+    if (lane >= combine_num_lanes(kNumRanks))
+        return;
+    const auto src = channels + combine_lane_table_offset(lane, kNumAICores, kNumRanks) + kNumAICores;
+    const auto dst = packed_combine_peers<kNumRanks>(channels, lane);
+    for (uint32_t peer = 0; peer < kNumRanks; ++peer)
+        write_combine_peer(dst + peer, asc_load_dev(src + peer));
+    asc_sync_data_barrier(DSB_DDR);
+}
 
 template <uint32_t kNumRanks>
 struct State {
@@ -23,7 +63,7 @@ struct State {
     uint32_t sq_depth, cq_depth, cqe_bytes;
     uint32_t head, committed_head, start_head, completions;
     uint32_t completed;
-    Peer peers[kNumRanks];
+    alignas(32) Peer peers[kNumRanks];
 };
 
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
@@ -51,6 +91,7 @@ struct Jetty {
     }
 
     // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
+    template <bool kPackedPeers = false>
     __aicore__ void init(__gm__ void* channels, uint32_t core_idx) {
         if constexpr (kNumRanks == 1) {
             state->head = state->committed_head = state->start_head = 0;
@@ -69,6 +110,15 @@ struct Jetty {
         const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
+        if constexpr (kPackedPeers) {
+            constexpr auto peer_bytes = kNumRanks * sizeof(Peer);
+            static_assert(peer_bytes % 32 == 0 and __builtin_offsetof(State<kNumRanks>, peers) % 32 == 0);
+            copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(state->peers),
+                          reinterpret_cast<__gm__ uint8_t*>(packed_combine_peers<kNumRanks>(
+                              static_cast<__gm__ uint64_t*>(channels), lane)),
+                          1, peer_bytes, peer_bytes);
+        }
+
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
         assert(channel->sqNum > 0 and channel->cqNum > 0);
         const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
@@ -91,27 +141,13 @@ struct Jetty {
         state->completions = static_cast<uint32_t>(packed_head >> 32);
         state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
 
-        for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++ peer_idx) {
-            auto& peer = state->peers[peer_idx];
-            const auto handle = asc_load_dev(table + kNumAICores + peer_idx);
-            peer.size = 0;
-            if (handle == 0)
-                continue;
-            const auto peer_channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(handle);
-            assert(peer_channel->remoteBufferNum == 1);
-            const auto remote = peer_channel->remoteBufferAddr[0].bufferInfo.rma;
-            const auto context = peer_channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
-            assert(remote.addr != 0 and remote.size != 0);
-            peer.tp_token = static_cast<uint64_t>(context.tpID) | (1ULL << 24) |
-                            (static_cast<uint64_t>(remote.protectionInfo.memInfo.ub.tokenId) << 32);
-            peer.token_value = remote.protectionInfo.memInfo.ub.tokenValue;
-            peer.base = remote.addr;
-            peer.size = remote.size;
-            peer.eid[0] = peer.eid[1] = 0;
-            for (uint32_t byte_idx = 0; byte_idx < 8; ++ byte_idx) {
-                peer.eid[0] |= static_cast<uint64_t>(context.remoteEID[byte_idx]) << (8 * byte_idx);
-                peer.eid[1] |= static_cast<uint64_t>(context.remoteEID[byte_idx + 8]) << (8 * byte_idx);
-            }
+        if constexpr (kPackedPeers) {
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeersReady{0};
+            notify<PIPE_MTE2, PIPE_S>(kPeersReady);
+            wait<PIPE_MTE2, PIPE_S>(kPeersReady);
+        } else {
+            for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++peer_idx)
+                write_combine_peer(state->peers + peer_idx, asc_load_dev(table + kNumAICores + peer_idx));
         }
     }
 
