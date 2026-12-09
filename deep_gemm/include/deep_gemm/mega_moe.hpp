@@ -1940,7 +1940,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 submit_urma(true);
                 retire_urma();
 #endif
+                // Cores without peer flags still publish their local window contribution.
+                uint32_t progress_trace = MAX_DYNAMIC_ITER;
+                if constexpr (kTimer && !kSentinel)
+                    if (core_idx >= kConfig.num_ranks)
+                        progress_trace = timer.begin(AIV_COMBINE_MTE_PREFIX);
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+                if constexpr (kTimer && !kSentinel) {
+                    if (core_idx >= kConfig.num_ranks) {
+                        timer.finish(AIV_COMBINE_MTE_PREFIX, progress_trace);
+                        timer.observe_tag(AIV_COMBINE_MTE_PREFIX, progress_trace, push.pool_block_idx, true);
+                    }
+                }
             }
         }
     };
@@ -2182,10 +2193,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
         asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
+        uint32_t prefix_trace = MAX_DYNAMIC_ITER;
+        if constexpr (kTimer)
+            if (core_idx < kConfig.num_ranks)
+                prefix_trace = timer.begin(AIV_COMBINE_MTE_PREFIX);
         for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
             copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        if constexpr (kTimer) {
+            if (core_idx < kConfig.num_ranks) {
+                timer.finish(AIV_COMBINE_MTE_PREFIX, prefix_trace);
+                timer.observe_tag(AIV_COMBINE_MTE_PREFIX, prefix_trace, num_routed_m_blocks);
+            }
+        }
     }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if constexpr (kSentinel) {

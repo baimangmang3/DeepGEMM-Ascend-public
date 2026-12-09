@@ -166,6 +166,8 @@ def _decode(raw, rank):
                     raise ValueError(f'rank {rank} lane {lane}: missing {family}[{index}] observation tag')
                 if family == 'AIV_COMBINE_MTE_PREFIX':
                     args['block_end'] = (tag >> 1) - 1
+                    if tag & 1:
+                        args['local_progress'] = True
                 else:
                     args.update(m_block=(tag >> 1) - 1, shared=bool(tag & 1))
             elif family in tags and 0 <= index < MAX_TAGGED_ITER:
@@ -194,39 +196,38 @@ def _decode(raw, rank):
 
 def _resolve_publications(events):
     """Use the native publication boundary for each work family."""
-    ready, prefixes, drains = {}, {}, {}
-    for _, core, _, family, _, _, end, _, _, args in events:
-        if family == 'AIC_GMM1_WAIT' and not args['shared']:
-            block = args['m_block']
-            ready[block] = min(end, ready.get(block, end))
+    dispatch, publications = {}, {}
+    for _, core, _, family, index, _, end, tile, _, args in events:
+        if family == 'AIV_DISPATCH_SYNC':
+            # Each core publishes once per routed block in ascending order, including
+            # zero-row owners. Early records also carry an explicit block tag.
+            dispatch[core, tile if tile is not None else index] = end
         elif family == 'AIV_COMBINE_MTE_PREFIX':
-            # Each publishing core writes a disjoint subset of peers.
-            limit = args['block_end']
-            prefixes[limit] = max(end, prefixes.get(limit, end))
-        elif family == 'AIV_COMBINE_MTE_DRAIN':
-            drains[core] = end
+            boundary = ('AIV1_combine_sent_submitted' if args.get('local_progress')
+                        else 'AIV1_peer_prefix_stores_submitted')
+            publications.setdefault(core, {})[args['block_end']] = (end, boundary)
+    limits = {core: sorted(windows) for core, windows in publications.items()}
 
-    limits = sorted(prefixes)
     for i, event in enumerate(events):
         _, core, _, family, _, start, producer_end, _, _, args = event
         if family not in WORK_FAMILIES:
             continue
         block = args['m_block']
+        observed = producer_end
         if family == 'AIV_COMBINE_BLOCK':
-            window = bisect_right(limits, block)
-            if window < len(limits):
-                observed = prefixes[limits[window]]
-                args['block_end'] = limits[window]
-                boundary = 'peer_prefix_stores_issued'
-            else:
-                observed = drains.get(core)
-                boundary = 'sentinel_sender_mte3_drained'
+            # With in-band sentinels, the row store itself publishes readiness.
+            # A core without a recorded local flag also ends at its last row submission.
+            boundary = 'AIV1_mte_row_stores_submitted'
+            windows = limits.get(core, ())
+            index = bisect_right(windows, block)
+            if index < len(windows):
+                limit = windows[index]
+                observed, boundary = publications[core][limit]
+                args['block_end'] = limit
         elif family == 'AIV_DISPATCH_BLOCK':
-            observed = ready.get(block)
-            boundary = 'GMM1_observed_dispatched'
+            boundary = 'AIV1_dispatched_submitted'
+            observed = dispatch.get((core, block))
         else:
-            # SwiGLU timestamps each tile immediately after its AIV1 publishes kLinear1Ready.
-            observed = producer_end
             boundary = 'AIV1_linear1_ready_submitted'
         if observed is None or observed < start:
             raise ValueError(f'core {core}: missing or invalid {boundary} for {family} block {block}')
@@ -311,7 +312,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
-                       dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
+                       dispatch_sync='producer AIV1 submitted its block progress after payload stores' if protocol == 10 else
+                                     'payload drain and progress submission; GMM1 issue marks consumer observation',
                        tags=f'Work spans carry full M/N or pass tags. Early issue/wait tags cover {MAX_TAGGED_ITER} records.',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))

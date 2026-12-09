@@ -213,6 +213,7 @@ class TimerTests(unittest.TestCase):
         raw.data[4], raw.data[5] = 1050, 1100  # Fixed AIC_METADATA_WAIT.
         raw.event(1, 'AIV_GMM1_PROLOGUE_ISSUE', 2000, 3200)
         raw.event(2, 'AIV_SHARED_GMM2_WAIT', 4500, 5000)
+        raw.event(2, 'AIV_DISPATCH_SYNC', 3800, 3870, tile=7)
         raw.event(2, 'AIV_DISPATCH_BLOCK', 3250, 3900, tile=7, rows=8, pairs=2)
         raw.event(2, 'AIV_SWIGLU_TILE', 3300, 3700, tile=6, n=13, rows=256)
         raw.event(2, 'AIV_SHARED_SWIGLU_TILE', 1700, 2000, tile=0, n=1, rows=17)
@@ -245,27 +246,31 @@ class TimerTests(unittest.TestCase):
         by_name = {e['name']: e for e in events}
         self.assertNotIn('AIV1_SCHED_POLL_0', by_name)
         dispatch = by_name['AIV_DISPATCH_BLOCK_0']
-        self.assertEqual((dispatch['tid'], dispatch['ts'], dispatch['dur']), (2, 2.25, 0.85))
+        self.assertEqual((dispatch['tid'], dispatch['ts'], dispatch['dur']), (2, 2.25, 0.62))
         self.assertEqual((dispatch['args']['m_block'], dispatch['args']['dispatch_pairs']), (7, 2))
         self.assertEqual(by_name['AIV_SWIGLU_TILE_0']['args']['n_block'], 13)
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
         combine = by_name['AIV_COMBINE_BLOCK_0']
-        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (10, 2, 'sentinel_sender_mte3_drained'))
+        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (10, 2, 'AIV1_mte_row_stores_submitted'))
 
+        self.assertEqual(combine['dur'], 1.55)
         self.assertEqual(dispatch['args']['producer_end_cycle'], 3900)
         self.assertEqual(by_name['AIV_SWIGLU_TILE_0']['dur'], 0.4)
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['dur'], 0.3)
         self.assertEqual(by_name['AIV_COMBINE_URMA_SEND_0']['dur'], 0.35)
         self.assertEqual(by_name['AIV_COMBINE_CQE_WAIT_0']['tid'], 11)
 
-    def test_mte_window_ends_after_last_publisher_and_excludes_previous_window(self):
+    def test_mte_uses_only_the_senders_own_covering_window(self):
         raw = Raw()
-        raw.event(2, 'AIV_COMBINE_MTE_PREFIX', 2000, 2500, tile=4)
-        raw.event(5, 'AIV_COMBINE_MTE_PREFIX', 4000, 4200, tile=8)
-        raw.event(8, 'AIV_COMBINE_MTE_PREFIX', 4000, 4400, tile=8)
+        for lane, end, local_progress in ((2, 4520, False), (5, 4200, False), (8, 4400, True)):
+            raw.event(lane, 'AIV_COMBINE_MTE_PREFIX', 4000, end, tile=8, shared=local_progress)
+            raw.event(lane, 'AIV_COMBINE_BLOCK', 3100, 3400, tile=4)
+        raw.event(11, 'AIV_COMBINE_MTE_PREFIX', 2000, 2500, tile=4)
         raw.event(11, 'AIV_COMBINE_BLOCK', 3100, 3400, tile=4)
-        block = next(e for e in timer.decode(raw) if e[3] == 'AIV_COMBINE_BLOCK')
-        self.assertEqual(block[5:7], (3100, 4400))
+        blocks = [e for e in timer._decode(raw, 0)[1] if e[3] == 'AIV_COMBINE_BLOCK']
+        self.assertEqual([e[6] for e in blocks], [4520, 4200, 4400, 3400])
+        self.assertEqual(blocks[2][9]['completion'], 'AIV1_combine_sent_submitted')
+        self.assertEqual(blocks[3][9]['completion'], 'AIV1_mte_row_stores_submitted')
 
     def test_swiglu_ends_on_its_own_lane_without_a_gmm2_observation(self):
         raw = Raw()
@@ -278,11 +283,21 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(event[6], event[9]['producer_end_cycle'])
             self.assertEqual(event[9]['completion'], 'AIV1_linear1_ready_submitted')
 
-    def test_dispatch_requires_its_ready_observation(self):
+    def test_mixed_dispatch_passes_share_the_cores_publication_beyond_early_tags(self):
+        args = dict(m_block=300)
+        events = [(0, 0, 'AIV1', 'AIV_DISPATCH_BLOCK', 0, 1000, 1100, 300, 1, dict(args, pass_id=0)),
+                  (0, 0, 'AIV1', 'AIV_DISPATCH_BLOCK', 1, 2100, 2310, 300, 1, dict(args, pass_id=1)),
+                  (0, 0, 'AIV1', 'AIV_DISPATCH_SYNC', 300, 2260, 2300, None, None, {}),
+                  (0, 1, 'AIV1', 'AIV_DISPATCH_SYNC', 300, 2560, 2600, None, None, {})]
+        timer._resolve_publications(events)
+        self.assertEqual([e[6] for e in events[:2]], [2300, 2300])
+
+    def test_dispatch_requires_its_own_publication(self):
         raw = Raw()
         raw.event(2, 'AIV_DISPATCH_BLOCK', 1500, 1800, tile=0)
-        raw.event(0, 'AIC_GMM1_WAIT', 1800, 2000, tile=0, shared=True)
-        with self.assertRaisesRegex(ValueError, 'GMM1_observed_dispatched'):
+        raw.event(5, 'AIV_DISPATCH_SYNC', 1600, 1700, tile=0)
+        raw.event(0, 'AIC_GMM1_WAIT', 1800, 2000, tile=0)
+        with self.assertRaisesRegex(ValueError, 'AIV1_dispatched_submitted'):
             timer.decode(raw)
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
