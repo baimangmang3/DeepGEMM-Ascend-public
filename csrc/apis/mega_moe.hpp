@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -302,6 +303,7 @@ static void register_apis(py::module_& m) {
         auto w = handle.get_workspace(get_workspace(ranks, experts, cap, topk, hidden, inter, shared, pod).config);
         return std::make_tuple(w.combine_input.offset, w.combine_bank_elems, w.retired.offset, w.mx_ready.offset);
     });
+    m.attr("_mx_combine_state_offset") = offsetof(layout::RetiredState, combine_state);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {

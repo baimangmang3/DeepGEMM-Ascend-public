@@ -251,8 +251,16 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, prev_tokens;
+    uint64_t epoch, num_experts, metadata_end;
+    // Low 32 bits retain the previous token count. The high word describes the
+    // kernel that actually ran, accessible to the benchmark after stream sync.
+    uint64_t combine_state;
 };
+static_assert(sizeof(RetiredState) == 4 * sizeof(uint64_t));
+
+__aicore__ constexpr uint32_t combine_features(CombineWireFormat format, bool gmm2_quant, bool cache_scales) {
+    return uint32_t{is_combine_mxfp8(format)} | (uint32_t{gmm2_quant} << 1) | (uint32_t{cache_scales} << 2);
+}
 
 // GM workspace layout; all offsets are relative to the allocation base
 struct Workspace {

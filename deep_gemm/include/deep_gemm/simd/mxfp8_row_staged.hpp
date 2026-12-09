@@ -32,6 +32,21 @@ __simd_callee__ inline void store_quant_256(vector_bfloat16_t even, vector_bfloa
     asc_storealign(dst, lo, all8);
 }
 
+__simd_callee__ inline void combine_scale_from_max(vector_uint16_t maxima, vector_uint16_t exponent,
+                                                   vector_uint16_t bias, vector_uint16_t zero,
+                                                   vector_uint16_t nan_scale, vector_uint16_t nan_recip,
+                                                   vector_bool active, vector_uint16_t& codes, vector_uint16_t& recip) {
+    vector_uint16_t shared;
+    asc_max_scalar(shared, maxima, uint16_t{8 << 7}, active);
+    asc_add_scalar(shared, shared, uint16_t{0xfc00}, active);
+    asc_shiftright_scalar(codes, shared, 7, active);
+    const auto nonfinite = asc_eq(maxima, exponent, active);
+    asc_select(codes, nan_scale, codes, nonfinite);
+    asc_sub(recip, bias, shared, active);
+    asc_select(recip, zero, recip, asc_eq(maxima, zero, active));
+    asc_select(recip, nan_recip, recip, nonfinite);
+}
+
 // Each load deinterleaves 256 BF16 inputs. Pairwise max plus datablock max
 // reduces exactly eight adjacent MX32 groups. Reuse the 256-byte scale
 // scratch first for group maxima, then for their BF16 reciprocal powers of two.
@@ -62,16 +77,9 @@ __simd_callee__ inline void quant_slab(__ubuf__ bfloat16_t* src, __ubuf__ uint8_
     }
     asc_storeunalign_post(write, partial, 0);
     asc_mem_bar(VST_VLD);
-    vector_uint16_t maxima, shared, codes, recip;
+    vector_uint16_t maxima, codes, recip;
     asc_loadalign(maxima, scratch);
-    asc_max_scalar(shared, maxima, uint16_t{8 << 7}, active);
-    asc_add_scalar(shared, shared, uint16_t{0xfc00}, active); // subtract 8 from the biased exponent
-    asc_shiftright_scalar(codes, shared, 7, active);
-    const auto nonfinite = asc_eq(maxima, exponent, active);
-    asc_select(codes, nan_scale, codes, nonfinite);
-    asc_sub(recip, bias, shared, active);
-    asc_select(recip, zero, recip, asc_eq(maxima, zero, active));
-    asc_select(recip, nan_recip, recip, nonfinite);
+    combine_scale_from_max(maxima, exponent, bias, zero, nan_scale, nan_recip, active, codes, recip);
     asc_storealign(scratch, recip, active);
     asc_mem_bar(VST_VLD);
 
@@ -100,6 +108,55 @@ __simd_vf__ inline void vf_quantize_staged(__ubuf__ bfloat16_t* x, __ubuf__ uint
     auto scratch = reinterpret_cast<__ubuf__ uint16_t*>(tmp);
     quant_slab<4096, kUnroll>(x, out, out + 5120, scratch);
     quant_slab<1024, kUnroll>(x + 4096, out + 4096, out + 5120 + 128, scratch);
+}
+
+// FIX supplies a BF16 slab with a 256-element pitch. Each row fits in two
+// vector registers. Keep it there through the MX32 reduction and conversion.
+__simd_vf__ inline void vf_quantize_gmm2_tile(__ubuf__ bfloat16_t* tile, uint32_t rows) {
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    uint32_t count = 8;
+    const auto eight = asc_update_mask_b16(count);
+    vector_uint16_t exponent, bias, zero, nan_scale, nan_recip, group;
+    asc_duplicate_scalar(exponent, uint16_t{0x7f80});
+    asc_duplicate_scalar(bias, uint16_t{0x7f00});
+    asc_duplicate_scalar(zero, uint16_t{0});
+    asc_duplicate_scalar(nan_scale, uint16_t{255});
+    asc_duplicate_scalar(nan_recip, uint16_t{0x7fc0});
+    asc_arange(reinterpret_cast<vector_int16_t&>(group), static_cast<int16_t>(0));
+    asc_shiftright_scalar(group, group, 4, all);  // 16 even/odd pairs per MX group
+    for (uint32_t m = 0; m < rows; ++m) {
+        auto row = tile + m * 256;
+        auto packed = reinterpret_cast<__ubuf__ uint8_t*>(row);
+        vector_bfloat16_t even, odd;
+        vector_uint16_t hi_even, hi_odd, maxima, codes, recip, factor;
+        asc_loadalign_deintlv(even, odd, row);
+        asc_and(hi_even, reinterpret_cast<vector_uint16_t&>(even), exponent, all);
+        asc_and(hi_odd, reinterpret_cast<vector_uint16_t&>(odd), exponent, all);
+        asc_max(maxima, hi_even, hi_odd, all);
+        asc_reduce_max_datablock(maxima, maxima, all);
+        combine_scale_from_max(maxima, exponent, bias, zero, nan_scale, nan_recip, eight, codes, recip);
+        asc_gather(factor, recip, group);
+        store_quant_256(even, odd, reinterpret_cast<vector_bfloat16_t&>(factor), packed);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(packed + 256), codes, eight);
+    }
+}
+
+// Each N tile owns a separate 32-byte GM block. Gather its first two
+// uint32 words into the contiguous E8M0 suffix required on the wire.
+template <uint32_t kTiles>
+__simd_vf__ inline void vf_pack_gmm2_scales(__ubuf__ uint8_t* dst, __ubuf__ uint8_t* stripes) {
+    static_assert(kTiles * 2 <= sizeof(vector_uint32_t) / sizeof(uint32_t));
+    uint32_t words = kTiles * 2;
+    const auto active = asc_update_mask_b32(words);
+    vector_uint32_t lane, tile, within_tile, one, indices, values;
+    asc_arange(reinterpret_cast<vector_int32_t&>(lane), 0);
+    asc_shiftright_scalar(tile, lane, 1, active);
+    asc_shiftleft_scalar(tile, tile, 3, active);
+    asc_duplicate_scalar(one, 1u);
+    asc_and(within_tile, lane, one, active);
+    asc_add(indices, tile, within_tile, active);
+    asc_gather(values, reinterpret_cast<__ubuf__ uint32_t*>(stripes), indices, active);
+    asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dst), values, active);
 }
 
 } // namespace deep_gemm::mega_moe

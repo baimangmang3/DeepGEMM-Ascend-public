@@ -11,6 +11,52 @@ from unittest.mock import patch
 
 
 class TransportReportTests(unittest.TestCase):
+    def test_format_ab_requires_same_routing_correct_width_and_parity(self):
+        script = Path(__file__).resolve().parents[1] / 'run_ep64_fp8_combine.sh'
+        worker, report = re.findall("<<'PY'\n(.*?)\nPY\n", script.read_text(encoding='utf8'), re.S)
+        compile(worker, 'worker', 'exec')
+        runner = ModuleType('run_megamoe_ep64')
+        runner.verify = lambda *args: None
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, run_megamoe_ep64=runner):
+            root = Path(tmp)
+            for mode in ('bf16_a', 'mxfp8_a', 'mxfp8_b', 'bf16_b'):
+                phase = root / mode
+                phase.mkdir()
+                mx = mode.startswith('mxfp8')
+                (phase / 'rank_max_percentiles.csv').write_text('tokens_per_rank,p50_us,p95_us\n512,100,100\n')
+                log = (f'BS512 combine backend=v5\nBS512 format={mode.split("_")[0]} backend=v5 '
+                       f'wire={5280 if mx else 10240} URMA_width={4096 if mx else 10240} '
+                       f'URMA_rows=1200 gmm2_quant={int(mx)} cache_scales={int(mx)}\n')
+                if mode == 'mxfp8_a':
+                    log += 'BS512 MX parity verified; BF16 max_token_normalized_squared_error=0.0005\n'
+                (phase / 'node0_fixture.log').write_text(log)
+                for rank in range(64):
+                    case = phase / f'node{rank//8:02d}/case001_bs512_shared1'
+                    case.mkdir(parents=True, exist_ok=True)
+                    # The slow rank changes across iterations. A median over ranks is wrong here.
+                    (case / f'rank{rank:04d}_msprof.csv').write_text('iteration,duration_us\n' + ''.join(
+                        f'{i},{(80 if mx else 100) + 4 * (rank == i)}\n' for i in range(1, 31)))
+            report = compile(report, 'report', 'exec')
+            out = io.StringIO()
+            with patch.object(sys, 'argv', ['report', tmp, '0', '512']), contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as done:
+                    exec(report, {})
+                self.assertEqual(done.exception.code, 0)
+                self.assertIn('BF16 P50/P95=104.000/104.000 us; MXFP8 P50/P95=84.000/84.000 us', out.getvalue())
+                self.assertIn('P50 speedup=1.2381x', out.getvalue())
+                for mode, original, invalid, message in (
+                    ('bf16_b', 'URMA_width=10240', 'URMA_width=4096', 'Invalid measured width'),
+                    ('mxfp8_b', 'URMA_rows=1200', 'URMA_rows=1100', 'Inconsistent routing'),
+                    ('mxfp8_b', 'cache_scales=1', 'cache_scales=0', 'Inconsistent routing'),
+                    ('mxfp8_a', 'error=0.0005', 'error=nan', 'Missing finite'),
+                ):
+                    path = root / mode / 'node0_fixture.log'
+                    content = path.read_text()
+                    path.write_text(content.replace(original, invalid))
+                    with self.subTest(mode=mode, invalid=invalid), self.assertRaisesRegex(ValueError, message):
+                        exec(report, {})
+                    path.write_text(content)
+
     def test_abba_wire_accounting_and_percentiles(self):
         script = Path(__file__).resolve().parents[1] / 'run_ep64_fp8_combine.sh'
         worker, report = re.findall("<<'PY'\n(.*?)\nPY\n", script.read_text(encoding='utf8'), re.S)

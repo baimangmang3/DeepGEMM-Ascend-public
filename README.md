@@ -212,7 +212,33 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 H=5120 的优化发送器默认使用 staged 量化，第二遍每次预取四组各 256 通道的 BF16 输入和对应的倒数，复用原来的 256 B scale scratch。可用 `DG_LL_COMBINE_UNROLL_QUANT=0` 对照原 staged 指令顺序，或用 `DG_LL_COMBINE_STAGED_QUANT=0` 对照 grouped 量化。
 
+在 `DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1` 的基础上，可独立打开下面两项实验优化。通用 API 中两个开关均默认关闭。
+
+| 开关 | 适用条件 | 实现 |
+| --- | --- | --- |
+| `DG_LL_COMBINE_GMM2_QUANT=1` | H=5120，staged 量化 | routed GMM2 的 FIX 把 BF16 舍入结果交给 AIV1。AIV1 在 UB 中按 256 列直接生成 256 B data 和 8 B scale。每个 N tile 拥有独立的 32 B scale 存储块，发送时将 20 块汇成线上的 160 B。shared GMM2 仍输出 BF16。 |
+| `DG_LL_COMBINE_CACHE_SCALES=1` | H=5120、TopK=6、BF16 输出、无 RMSNorm | Reduce 按通道倒序覆盖首行。每条有效路由缓存当前 64 个 scale 的解码结果，20 个计算 tile 总共读取、解码 3 个窗口，并按原路由顺序进行 FP32 累加。 |
+
+在 4096 B 分流下，开启 GMM2 量化后，发送侧每条跨机行从本地 GM 读 1024 B 尾部 data 和 640 B scale 块。URMA 直接读取 GMM2 写好的前缀，MTE 将 1184 B 写入对端。以往的发送器会先读回 10240 B BF16 并把前缀重新写入本地 GM。纯 URMA 模式只需回填 160 B 连续 scale，同机 MTE 模式仍发送完整的 5280 B。这些数字是代码请求的字节数，实际 HBM 流量和耗时取决于缓存、事务粒度以及 AIV1 与 GEMM 的重叠程度。
+
 EP16/32/64 的 BS256 和 BS1024 在 H=5120、TopK=6、shared=1、BF16 输出、无 RMSNorm 的 staged 分流路径上默认提前发布已完成行的 epoch。BS256 借用已有 doorbell，BS1024 累计至少 16 行后可主动提交。发送核在后续 Combine 工作中查询 CQ，确认一批的 URMA 和 MTE 都已完成后，即可发布这批行的 epoch。目的地址表占用已有 UB 空隙中的 1 KiB。将 `DG_LL_COMBINE_EARLY_EPOCH=0 DG_LL_COMBINE_UB_JOURNAL=0` 同时传给启动脚本可对照原协议。对照整个改动时再加 `DG_LL_COMBINE_UNROLL_QUANT=0`，比较两份 `--quant-ab` 报告的 staged 列。
+
+行日志循环复用已发布前缀的槽位，仅在同时积压 128 个未发布目的地址时因日志容量强制排空。等待下一块 GMM2 时可以查询已提交的 CQ。BF16 下一次使用同一块缓冲区仍需要哨兵，inactive bank 继续按原协议重置。
+
+在 EP64 的 node0 上运行 BF16 与优化 MXFP8 的端到端对照：
+
+```bash
+SKIP_BUILD=0 ENABLE_TIMER=0 BS_LIST="32 64 128 256 512 1024" bash run_ep64_fp8_combine.sh --format-ab
+```
+
+`--format-ab` 默认在 MXFP8 两轮同时打开以上两个开关。四轮依次为 BF16、MXFP8、MXFP8、BF16，各轮固定权重、输入、路由和 backend。每种格式用 60 个样本计算 P50/P95，每个样本取当轮 64 个 rank 的最大融合 kernel 耗时。报告包含两种格式之差、正反顺序的 P50 差、设备实际执行的特化以及 URMA WRITE 宽度。精度检查另行比较旧 MXFP8 和新路径的报文及 BF16 输出，检查部分有效路由和格式切回 BF16 的情况，同时报告相对 BF16 的最大逐 token 归一化平方误差。
+
+复用已编译的扩展可分别测发送和接收的贡献。下例仅开启发送端，将两个开关的值对调即可只测接收端，将两者均置零可测原 staged 收发路径。BS512 可在同一配置上分别指定 `DG_LL_COMBINE_EARLY_EPOCH=0 DG_LL_COMBINE_UB_JOURNAL=0` 和 `DG_LL_COMBINE_EARLY_EPOCH=1 DG_LL_COMBINE_UB_JOURNAL=1`，观察提前发布的影响。
+
+```bash
+DG_LL_COMBINE_GMM2_QUANT=1 DG_LL_COMBINE_CACHE_SCALES=0 \
+  SKIP_BUILD=1 BS_LIST="256 512" bash run_ep64_fp8_combine.sh --format-ab
+```
 
 在 node0 宿主机的共享 checkout 运行：
 

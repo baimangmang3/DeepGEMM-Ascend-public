@@ -86,6 +86,10 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                             read_switch("DG_LL_MXFP8_SPLIT_URMA", config.hidden == 5120);
     DJ_HOST_ASSERT(not split_urma or config.hidden == 5120, "split URMA requires H=5120");
     const bool unroll_quant = staged_quant and read_switch("DG_LL_COMBINE_UNROLL_QUANT", true);
+    const bool gmm2_quant = staged_quant and read_switch("DG_LL_COMBINE_GMM2_QUANT", false);
+    const bool cache_scales = wire_format == "MxFp8Optimized" and config.hidden == 5120 and
+                              config.num_topk == 6 and args.y.scalar_type() == torch::kBFloat16 and
+                              args.rms_weight == nullptr and read_switch("DG_LL_COMBINE_CACHE_SCALES", false);
     const bool journal_supported = args.urma_channels != nullptr and wire_format == "MxFp8Optimized" and
                                    config.hidden == 5120 and config.num_topk == 6 and config.num_shared_experts == 1 and
                                    args.rms_weight == nullptr and args.y.scalar_type() == torch::kBFloat16;
@@ -93,8 +97,9 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                  (args.num_tokens == 256 or args.num_tokens == 1024);
     const bool early_epoch = journal_supported and read_switch("DG_LL_COMBINE_EARLY_EPOCH", pipeline_epochs);
     const bool ub_journal = journal_supported and read_switch("DG_LL_COMBINE_UB_JOURNAL", pipeline_epochs);
-    const auto sender_args = (interleave_rows or grouped_quant or split_urma or early_epoch or ub_journal)
-        ? std::format(", {}, {}, {}, {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma, unroll_quant, early_epoch, ub_journal) : "";
+    const auto sender_args = (interleave_rows or grouped_quant or split_urma or early_epoch or ub_journal or cache_scales)
+        ? std::format(", {}, {}, {}, {}, {}, {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma,
+                      unroll_quant, early_epoch, ub_journal, gmm2_quant, cache_scales) : "";
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>

@@ -20,7 +20,8 @@ on_node() {
     shift
     local key
     local -a overrides=() unset_args=()
-    for key in DG_LL_MXFP8_SPLIT_URMA DG_LL_COMBINE_UNROLL_QUANT DG_LL_COMBINE_EARLY_EPOCH DG_LL_COMBINE_UB_JOURNAL; do
+    for key in DG_LL_MXFP8_SPLIT_URMA DG_LL_COMBINE_UNROLL_QUANT DG_LL_COMBINE_EARLY_EPOCH DG_LL_COMBINE_UB_JOURNAL \
+               DG_LL_COMBINE_GMM2_QUANT DG_LL_COMBINE_CACHE_SCALES; do
         unset_args+=(-u "$key")
         if [[ -v $key ]]; then overrides+=("$key=${!key}"); fi
     done
@@ -77,8 +78,10 @@ prepare() {
     fi
     local ext
     ext=$("$python" -c 'from pathlib import Path; import deep_gemm; p=Path(deep_gemm._C.__file__).resolve(); assert p.parent==Path.cwd()/"deep_gemm",p; print(p)')
-    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_trace_layout") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_UNROLL_QUANT "$ext" || LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
-        echo "Use SKIP_BUILD=0 to build the single-token timer v11 extension in $repo" >&2
+    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_combine_state_offset") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' ||
+       ! LC_ALL=C grep -aFqs DG_LL_COMBINE_GMM2_QUANT "$ext" || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_CACHE_SCALES "$ext" ||
+       LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
+        echo "Use SKIP_BUILD=0 to build the extension with GMM2 and Reduce switches in $repo" >&2
         return 1
     fi
 }
@@ -93,18 +96,25 @@ worker() {
         chmod 644 "$tmp" && mv -f "$tmp" "$shim/bits/stl_pair.h"
         export CPLUS_INCLUDE_PATH="$shim${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     fi
-    local staged=1
+    local staged=1 format=mxfp8
     case $phase in
         grouped) staged=0 ;; staged) step=1 ;;
         urma_a) step=0; export DG_LL_MXFP8_SPLIT_URMA=0 ;; split_a) step=1; export DG_LL_MXFP8_SPLIT_URMA=1 ;;
         split_b) step=2; export DG_LL_MXFP8_SPLIT_URMA=1 ;; urma_b) step=3; export DG_LL_MXFP8_SPLIT_URMA=0 ;;
+        bf16_a) format=bf16 ;; mxfp8_a) step=1 ;;
+        mxfp8_b) step=2 ;; bf16_b) step=3; format=bf16 ;;
         *) return 2 ;;
     esac
     export DG_TRANSPORT_CHECK=$([[ $phase == urma_a ]] && echo 1 || echo 0)
     export DG_TRANSPORT_AB=$([[ $phase == urma_* || $phase == split_* ]] && echo 1 || echo 0)
+    export DG_FORMAT_AB=$([[ $phase == bf16_* || $phase == mxfp8_* ]] && echo 1 || echo 0)
+    export DG_FORMAT_CHECK=$([[ $phase == mxfp8_a ]] && echo 1 || echo 0)
+    if [[ $DG_FORMAT_AB == 1 ]]; then
+        export DG_LL_COMBINE_GMM2_QUANT=${DG_LL_COMBINE_GMM2_QUANT:-1} DG_LL_COMBINE_CACHE_SCALES=${DG_LL_COMBINE_CACHE_SCALES:-1}
+    fi
     export MASTER_ADDR="${hosts[0]}" MASTER_PORT="$((port+step))" WORLD_SIZE=8 RANK="$node"
     export DG_HCCL_LAYER=hybrid HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=1200 EP_DISABLE_BARRIER_PROFILING=0
-    export DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1 DG_LL_COMBINE_OPTIMIZED_SEND=1 DG_LL_COMBINE_GROUPED_QUANT=1
+    export DG_MEGA_MOE_LL_COMBINE="$format" DG_LL_FP8_COMBINE=1 DG_LL_COMBINE_OPTIMIZED_SEND=1 DG_LL_COMBINE_GROUPED_QUANT=1
     export DG_LL_COMBINE_STAGED_QUANT="$staged"
     local dir pid
     printf -v dir '%s/%s/node%02d' "$run" "$phase" "$node"
@@ -155,13 +165,20 @@ def check_pair(case, urma_rows, ranks_per_host):
     expected = torch.bincount(remote, minlength=world).to(case.y.device)
     dist.all_reduce(expected, group=group)
     expected = expected[rank].item()
+    compare_format = os.getenv('DG_FORMAT_CHECK') == '1'
+    if compare_format:
+        with patch.dict(os.environ, DG_MEGA_MOE_LL_COMBINE='bf16'):
+            bf16 = case.run_fused(out=torch.full_like(case.y, float('nan')), low_latency=True).cpu()
     modes = [('0', False, 0), ('1', False, 0)]
+    if compare_format:
+        modes.insert(1, ('legacy_staged', False, 0))
     if urma_rows is not None:
         modes += [('0', True, None), ('1', True, None)]
-        if os.getenv('DG_TRANSPORT_AB') == '1':
+        if os.getenv('DG_TRANSPORT_AB') == '1' or compare_format:
             modes += [('1', True, 1), ('1', True, 0), ('1', True, 1)]
     reference = None
-    for index, (flag, via_urma, setting) in enumerate(modes):
+    for index, (quant, via_urma, setting) in enumerate(modes):
+        flag = '1' if quant == 'legacy_staged' else quant
         split = int(os.getenv('DG_LL_MXFP8_SPLIT_URMA', '1')) if setting is None else setting
         poison = (0x55 + index * 17) & 255
         torch.npu.synchronize()
@@ -175,6 +192,9 @@ def check_pair(case, urma_rows, ranks_per_host):
         torch.npu.synchronize()
         dist.barrier(buf.group)
         override = {} if setting is None else {'DG_LL_MXFP8_SPLIT_URMA': str(setting)}
+        if quant in ('0', 'legacy_staged'):
+            override.update(DG_LL_COMBINE_GMM2_QUANT='0', DG_LL_COMBINE_CACHE_SCALES='0',
+                            DG_LL_COMBINE_EARLY_EPOCH='0', DG_LL_COMBINE_UB_JOURNAL='0')
         with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, **override):
             case.run_fused(out=y, low_latency=True, combine_urma=via_urma)
         torch.npu.synchronize()
@@ -212,6 +232,47 @@ def check_pair(case, urma_rows, ranks_per_host):
                 print(f'BS{y.size(0)} split={split} staged={flag} verified rows={n} URMA_payload={n*width} '
                       f'peer_MTE_tail={n*(wire_bytes-width)}', flush=True)
             print(f'BS{y.size(0)} staged={flag} urma={via_urma} matches grouped MTE on {world} ranks; URMA WRITEs={counts[-1].item()}', flush=True)
+    if compare_format:
+        # Bit parity with the previous MX implementation is checked above. Also
+        # measure the quantization error against BF16 on these same inputs.
+        mx, baseline = y.float(), bf16.float()
+        per_token = (mx - baseline).square().sum(1) / (mx.square() + baseline.square()).sum(1).clamp_min(1e-30)
+        error = per_token.max().to(case.y.device)
+        dist.all_reduce(error, op=dist.ReduceOp.MAX, group=group)
+        if not error.isfinite().item():
+            raise ValueError('Non-finite BF16/MXFP8 comparison')
+        if rank == 0:
+            print(f'BS{mx.size(0)} MX parity verified; BF16 max_token_normalized_squared_error={error.item():.8g}', flush=True)
+        # Exercise compacted input rows, including the shared-only case. Restore
+        # the original routing before the timed launches in this process.
+        tokens = case.topk_idx.size(0)
+        lengths = torch.arange(tokens, device=case.y.device) % (k + 1)
+        slots = torch.arange(k, device=case.y.device)
+        # Rotate the omitted slots so the first valid route need not be slot zero.
+        keep = (slots[None, :] - lengths[:, None]) % k < lengths[:, None]
+        buf.topk_idx[:tokens].copy_(case.topk_idx.masked_fill(~keep, -1))
+        try:
+            torch.npu.synchronize()
+            dist.barrier(group)
+            with patch.dict(os.environ, DG_LL_COMBINE_GMM2_QUANT='0', DG_LL_COMBINE_CACHE_SCALES='0'):
+                ref = case.run_fused(out=torch.full_like(case.y, float('nan')), low_latency=True, combine_urma=False)
+            torch.npu.synchronize()
+            dist.barrier(group)
+            candidate = case.run_fused(out=torch.full_like(case.y, float('nan')), low_latency=True)
+            bad = ((ref.view(torch.int16) != candidate.view(torch.int16)) | ~candidate.isfinite()).sum()
+            dist.all_reduce(bad, group=group)
+            if bad.item():
+                raise ValueError(f'BS{tokens}: masked-route MX output differs in {bad.item()} elements')
+        finally:
+            buf.topk_idx[:tokens].copy_(case.topk_idx)
+        torch.npu.synchronize()
+        dist.barrier(group)
+        with patch.dict(os.environ, DG_MEGA_MOE_LL_COMBINE='bf16'):
+            restored = case.run_fused(out=torch.full_like(case.y, float('nan')), low_latency=True)
+        bad = (restored.view(torch.int16) != bf16.to(restored.device).view(torch.int16)).sum()
+        dist.all_reduce(bad, group=group)
+        if bad.item():
+            raise ValueError(f'BS{tokens}: BF16 output changed after MX bank reuse')
 
 
 def test(local_rank, directory, timed, routing, batches):
@@ -219,13 +280,18 @@ def test(local_rank, directory, timed, routing, batches):
     assert world == 64
     rank_hosts = [r // 8 for r in range(world)]
     grouped = os.environ['DG_LL_COMBINE_STAGED_QUANT'] == '0'
+    implicit_epochs = [name for name in ('DG_LL_COMBINE_EARLY_EPOCH', 'DG_LL_COMBINE_UB_JOURNAL') if name not in os.environ]
     align = ClockAlign(group, 200000) if int(os.getenv('CLOCK_ALIGN', '1')) else None
     for idx, bs in enumerate(batches, 1):
         policy = select_pod_union_flash_policy(bs, ep=world, local_ranks=8, hidden=5120, intermediate_hidden=2304,
                                               experts=384, topk=6, shared=1, low_latency=True,
                                               force_mte=os.getenv('COMBINE_POLICY', 'auto') == 'mte')
-        if os.getenv('DG_TRANSPORT_AB') == '1' and not policy.combine_urma:
-            raise ValueError(f'BS{bs} has no remote URMA policy for --transport-ab')
+        if os.getenv('DG_TRANSPORT_AB') == '1':
+            if not policy.combine_urma:
+                raise ValueError(f'BS{bs} has no remote URMA policy for --transport-ab')
+            # Use the staged split policy on both sides of the transport comparison.
+            for name in implicit_epochs:
+                os.environ[name] = str(int(bs in (256, 1024)))
         if rank == 0:
             print(f'BS{bs} combine backend={policy.backend}', flush=True)
         base = deep_gemm.SymmBuffer(group, 384, bs, 6, 5120, 2304, num_shared_experts=1, union_sync=policy.union_sync,
@@ -249,23 +315,45 @@ def test(local_rank, directory, timed, routing, batches):
                 finally:
                     deep_gemm._C.set_dry_run(False)
             dist.barrier(group)
-            if grouped or os.getenv('DG_TRANSPORT_CHECK') == '1':
+            if grouped or os.getenv('DG_TRANSPORT_CHECK') == '1' or os.getenv('DG_FORMAT_CHECK') == '1':
                 check_pair(case, urma_rows, 8)
             case.clock_align = align
             path = directory / f'case{idx:03d}_bs{bs}_shared1'
             path.mkdir(exist_ok=True)
             stats = benchmark(case, skip_baseline_timing=True, low_latency=True, sample_csv=path/f'rank{rank:04d}_msprof.csv')
+            fmt = os.environ['DG_MEGA_MOE_LL_COMBINE']
+            h = case.buffer.hidden
+            wire = 2*h if fmt == 'bf16' else h + h//32
+            width, remote_rows = 0, 0
             if policy.combine_urma:
                 # Read the specialization used by the measured launch, outside the timed region.
-                h = case.buffer.hidden
-                expected = 4096 if int(os.getenv('DG_LL_MXFP8_SPLIT_URMA', '1')) else h + h//32
+                width = 4096 if fmt == 'mxfp8' and int(os.getenv('DG_LL_MXFP8_SPLIT_URMA', '1')) else wire
                 widths = base.handle._mx_urma_stats[urma_rows.numel():]
-                wrong = (widths != expected).any().long()
+                wrong = ((widths != width).any() | (urma_rows < 0).any()).long()
                 dist.all_reduce(wrong, group=group)
                 if wrong.item():
-                    raise RuntimeError(f'BS{bs}: measured URMA WRITE width differs from {expected} B; check build and worker environment')
+                    raise RuntimeError(f'BS{bs}: measured URMA row count or WRITE width differs from {width} B')
+                total = urma_rows.sum()
+                dist.all_reduce(total, group=group)
+                remote_rows = int(total.item())
                 if rank == 0:
-                    print(f'BS{bs} measured MXFP8: URMA={expected} B MTE_tail={h+h//32-expected} B per remote row', flush=True)
+                    print(f'BS{bs} measured {fmt.upper()}: URMA={width} B MTE_tail={wire-width} B per remote row', flush=True)
+            if os.getenv('DG_FORMAT_AB') == '1':
+                buf = case.buffer
+                _, _, retired, _ = deep_gemm._C._mx_trace_layout(buf.handle, world, buf.num_experts, bs, buf.num_topk,
+                    h, buf.intermediate_hidden, buf.num_shared_experts, buf._union_sync_mode)
+                offset = retired + deep_gemm._C._mx_combine_state_offset
+                state = buf.buffer.view(torch.uint8).narrow(0, offset, 8).view(torch.int64)
+                expected_features = (1 | int(os.environ['DG_LL_COMBINE_GMM2_QUANT']) << 1 |
+                                     int(os.environ['DG_LL_COMBINE_CACHE_SCALES']) << 2) if fmt == 'mxfp8' else 0
+                wrong = (state != ((expected_features << 32) | bs)).long()
+                dist.all_reduce(wrong, group=group)
+                if wrong.item():
+                    raise RuntimeError(f'BS{bs}: measured kernel specialization differs from the requested {fmt} settings')
+                if rank == 0:
+                    actual = int(state.item()) >> 32
+                    print(f'BS{bs} format={fmt} backend={policy.backend} wire={wire} URMA_width={width} '
+                          f'URMA_rows={remote_rows} gmm2_quant={(actual >> 1) & 1} cache_scales={(actual >> 2) & 1}', flush=True)
             if local_rank == 0:
                 # The upstream HBM/Comm estimates assume a BF16 return row.
                 print(f"BS{bs} {stats.partition(' | HBM ')[0]}", flush=True)
@@ -318,8 +406,10 @@ def percentiles(values):
     values = list(values)
     return [median(values), quantiles(values, n=100, method='inclusive')[94] if len(values) > 1 else values[0]]
 
-ab = (run/'urma_a').is_dir()
-modes = ('urma_a','split_a','split_b','urma_b') if ab else ('grouped','staged')
+format_ab = (run/'bf16_a').is_dir()
+ab = (run/'urma_a').is_dir() or format_ab
+modes = (('bf16_a', 'mxfp8_a', 'mxfp8_b', 'bf16_b') if format_ab else
+         ('urma_a', 'split_a', 'split_b', 'urma_b') if ab else ('grouped', 'staged'))
 node0_log, = (run / modes[0]).glob('node0_*.log')
 log = node0_log.read_text()
 backends = dict(re.findall(r'^BS(\d+) combine backend=(mte|v0|v5)$', log, re.M))
@@ -359,7 +449,12 @@ for mode in modes:
             off.extend([*on, on[0]-off[0], on[1]-off[1]])
 if ab:
     print('All percentiles below are kernel-only, timer OFF, per-iteration maximum across 64 ranks.')
-    print('Order: URMA, split, split, URMA. Values in us.')
+    print(f'Order: {", ".join(modes)}. Values in us.')
+    if format_ab:
+        phase_logs = {}
+        for mode in modes:
+            path, = (run/mode).glob('node0_*.log')
+            phase_logs[mode] = path.read_text()
     for idx, bs in enumerate(batches,1):
         samples = {}
         for mode in modes:
@@ -375,6 +470,43 @@ if ab:
                     raise ValueError(f'Invalid PMU duration in {f}')
                 ranks.append(durations)
             samples[mode] = list(map(max, zip(*ranks)))
+        if int(timed):
+            for mode in modes:
+                print(f'BS{bs} {mode} timer-on minus off P50/P95: {results[mode,bs][4:6]} us')
+        if format_ab:
+            backend = backends[str(bs)]
+            route_counts, settings = set(), set()
+            for mode in modes:
+                fmt = mode.split('_')[0]
+                hits = re.findall(rf'^BS{bs} format={fmt} backend={backend} wire=(\d+) URMA_width=(\d+) '
+                                  r'URMA_rows=(\d+) gmm2_quant=([01]) cache_scales=([01])$', phase_logs[mode], re.M)
+                if len(hits) != 1:
+                    raise ValueError(f'Missing measured format or backend for BS{bs} {mode}')
+                wire, width, rows, gmm2, cache = map(int, hits[0])
+                allowed = (0,) if backend == 'mte' else (10240,) if fmt == 'bf16' else (4096, 5280)
+                if (wire != (10240 if fmt == 'bf16' else 5280) or width not in allowed or
+                    bool(rows) != bool(width) or (fmt == 'bf16' and (gmm2 or cache))):
+                    raise ValueError(f'Invalid measured width or route count for BS{bs} {mode}')
+                if fmt == 'mxfp8':
+                    settings.add((width, gmm2, cache))
+                route_counts.add(rows)
+            if len(route_counts) != 1 or len(settings) != 1:
+                raise ValueError(f'Inconsistent routing or MX settings across phases for BS{bs}')
+            matches = re.findall(rf'^BS{bs} MX parity verified; BF16 max_token_normalized_squared_error=(\S+)$',
+                                 phase_logs['mxfp8_a'], re.M)
+            if len(matches) != 1 or not isfinite(float(matches[0])) or float(matches[0]) < 0:
+                raise ValueError(f'Missing finite same-input format comparison for BS{bs}')
+            width, gmm2, cache = settings.pop()
+            baseline = percentiles(samples['bf16_a'] + samples['bf16_b'])
+            candidate = percentiles(samples['mxfp8_a'] + samples['mxfp8_b'])
+            deltas = [median(samples['mxfp8_'+x]) - median(samples['bf16_'+x]) for x in 'ab']
+            print(f'BS{bs} {backend} gmm2_quant={gmm2} cache_scales={cache}, URMA_rows={route_counts.pop()} '
+                  f'MX_URMA_width={width} B, max_token_error={matches[0]}')
+            print(f'BS{bs}: BF16 P50/P95={baseline[0]:.3f}/{baseline[1]:.3f} us; '
+                  f'MXFP8 P50/P95={candidate[0]:.3f}/{candidate[1]:.3f} us; '
+                  f'MX-minus-BF16={candidate[0]-baseline[0]:+.3f}/{candidate[1]-baseline[1]:+.3f} us; '
+                  f'P50 speedup={baseline[0]/candidate[0]:.4f}x; order deltas={deltas}')
+            continue
         row_counts = set()
         for split, width in [(0,5280),(1,4096)]:
             chk=re.findall(rf'^BS{bs} split={split} staged=1 verified rows=(\d+) URMA_payload=(\d+) peer_MTE_tail=(\d+)$',log,re.M)
@@ -384,9 +516,6 @@ if ab:
             print(f'BS{bs} split={split} rows/URMA_bytes/MTE_tail_bytes={chk[-1]} (logical data, excludes notifications)')
         if len(row_counts) != 1:
             raise ValueError(f'BS{bs}: pure/split routed row counts differ')
-        if int(timed):
-            for mode in modes:
-                print(f'BS{bs} {mode} timer-on minus off P50/P95: {results[mode,bs][4:6]} us')
         u = percentiles(samples['urma_a']+samples['urma_b'])
         h = percentiles(samples['split_a']+samples['split_b'])
         deltas = [median(samples['split_'+x])-median(samples['urma_'+x]) for x in 'ab']
@@ -435,14 +564,19 @@ stop_local() {
 }
 
 phases=(grouped staged)
+report_name=quant
 case ${1:---quant-ab} in
-    --help|-h) echo "Usage: [SKIP_BUILD=1] [ENABLE_TIMER=1] [BS_LIST='256 1024'] bash $0 --quant-ab | --transport-ab"; exit ;;
+    --help|-h) echo "Usage: [SKIP_BUILD=1] [ENABLE_TIMER=1] [BS_LIST='32 64 128 256 512 1024'] bash $0 --format-ab | --quant-ab | --transport-ab"; exit ;;
     --prepare) prepare; exit ;;
     --worker) worker "$2" "$3" "$4"; exit ;;
     --report) shift; report "$@"; exit ;;
     --stop) stop_local "$2" "$3"; exit ;;
     --quant-ab) ;;
     --transport-ab) phases=(urma_a split_a split_b urma_b) ;;
+    --format-ab)
+        report_name=format
+        phases=(bf16_a mxfp8_a mxfp8_b bf16_b)
+        read -ra batches <<< "${BS_LIST:-32 64 128 256 512 1024}" ;;
     *) echo "Unknown argument $1; use --help" >&2; exit 2 ;;
 esac
 [[ $skip =~ ^[01]$ && $timer =~ ^[01]$ && $port =~ ^[1-9][0-9]{0,4}$ && $((port+${#phases[@]}-1)) -le 65535 &&
@@ -452,7 +586,7 @@ for bs in "${batches[@]}"; do [[ $bs =~ ^[1-9][0-9]{0,3}$ && $bs -le 4096 ]] || 
 logs=${LOG_DIR:-$repo/ep64_logs}
 mkdir -p "$logs"
 ts=$(date +%Y%m%d_%H%M%S_%N)
-run="$(cd "$logs" && pwd)/quant_$ts"
+run="$(cd "$logs" && pwd)/${report_name}_$ts"
 mkdir "$run"
 echo "EP64 logs: $run"
 write_driver "$run"
@@ -474,8 +608,8 @@ failure() {
         stop_workers
         { echo "EP64 failed (phase=${phase:-build/report}); logs: $run"
           find "$run" -name '*.log' -type f -exec grep -H -m2 -E 'RuntimeError:|ValueError:|AssertionError|fatal error:|HcclChannelAcquire.*failed|Use SKIP_BUILD|Error:' {} + | cut -c1-700 | head -40 || true
-        } | tee "$run/quant-failure.txt"
-        echo "Validation report: $run/quant-failure.txt"
+        } | tee "$run/$report_name-failure.txt"
+        echo "Validation report: $run/$report_name-failure.txt"
     fi
 }
 trap failure EXIT
@@ -483,8 +617,8 @@ trap 'exit 130' INT TERM
 on_node 0 --prepare 2>&1 | tee "$run/build_node0_$ts.log"
 for phase in "${phases[@]}"; do
     mkdir "$run/$phase"
-    if [[ $phase == urma_* || $phase == split_* ]]; then require_ep64_idle; fi
-    echo "Running $phase MXFP8, BS=${batches[*]}, timer=$timer"
+    if [[ $phase != grouped && $phase != staged ]]; then require_ep64_idle; fi
+    echo "Running $phase, BS=${batches[*]}, timer=$timer"
     pids=()
     for node in "${!hosts[@]}"; do
         log="$run/$phase/node${node}_$ts.log"
@@ -505,5 +639,5 @@ for phase in "${phases[@]}"; do
 done
 phase=
 on_node 0 --report "$run" "$timer" "${batches[@]}" 2>&1 | tee "$run/summary_node0_$ts.log"
-cp "$run/summary_node0_$ts.log" "$run/quant-ep64.txt"
-echo "Report: $run/quant-ep64.txt"
+cp "$run/summary_node0_$ts.log" "$run/$report_name-ep64.txt"
+echo "Report: $run/$report_name-ep64.txt"
