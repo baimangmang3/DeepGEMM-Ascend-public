@@ -11,6 +11,8 @@ namespace deep_gemm::urma {
 constexpr uint32_t kNumWQEBBBytes = 64;
 constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
+constexpr PipeEvent<PIPE_MTE2, PIPE_S> kJettyCacheLoad{2};
+constexpr PipeEvent<PIPE_MTE3, PIPE_S> kJettyCacheStore{4};
 
 struct Peer {
     uint64_t tp_token, eid[2], token_value, base, size;
@@ -18,12 +20,63 @@ struct Peer {
 
 template <uint32_t kNumRanks>
 struct State {
+    uint64_t cached_channels;
     uint64_t sq, sq_head, sq_doorbell, sq_tail;
     uint64_t cq, cq_tail, cq_doorbell;
     uint32_t sq_depth, cq_depth, cqe_bytes;
     uint32_t head, committed_head, start_head, completions;
     uint32_t completed;
     Peer peers[kNumRanks];
+};
+
+// Register-resident CQ drain state so final CQE retirement overlaps with UB-reusing combine reduction.
+struct DrainState {
+    uint64_t cq, cq_tail, cq_doorbell, sq_tail;
+    uint32_t sq_depth, cq_depth, cqe_bytes;
+    uint32_t completed, completions;
+
+    template <uint32_t kNumRanks>
+    static __aicore__ __forceinline__ DrainState capture(const __ubuf__ State<kNumRanks>* state) {
+        return {
+            state->cq, state->cq_tail, state->cq_doorbell, state->sq_tail,
+            state->sq_depth, state->cq_depth, state->cqe_bytes,
+            state->completed, state->completions,
+        };
+    }
+
+    __aicore__ __forceinline__ bool done() const {
+        return completed == completions;
+    }
+
+    __aicore__ __forceinline__ bool poll_ready() {
+        if (completed == completions)
+            return true;
+        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq_tail);
+        uint32_t cur_sq_tail = 0;
+        bool drained = false;
+        while (completed != completions) {
+            const uint32_t tail = completed;
+            const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq +
+                static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
+            const uint32_t header = asc_load_dev(cqe);
+            if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
+                break;
+            assert((header >> 16) == 0);
+            if (not drained) {
+                cur_sq_tail = asc_load_dev(sq_tail_ptr);
+                drained = true;
+            }
+            const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
+            cur_sq_tail = cur_sq_tail + ((completed_slot - cur_sq_tail) & (sq_depth - 1)) + 1;
+            ++ completed;
+        }
+        if (drained) {
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
+            asc_store_dev(sq_tail_ptr, cur_sq_tail);
+        }
+        return completed == completions;
+    }
 };
 
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
@@ -46,18 +99,32 @@ struct Jetty {
     }
 
     __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, __gm__ void* channels,
-                     uint32_t rank_idx, uint32_t core_idx): Jetty(state, wqe_stages, rank_idx) {
-        init(channels, core_idx);
+                     uint32_t rank_idx, uint32_t core_idx, __gm__ uint8_t* cache_gm = nullptr): Jetty(state, wqe_stages, rank_idx) {
+        init(channels, core_idx, cache_gm);
     }
 
     // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
-    __aicore__ void init(__gm__ void* channels, uint32_t core_idx) {
+    __aicore__ void init(__gm__ void* channels, uint32_t core_idx, __gm__ uint8_t* cache_gm = nullptr) {
         if constexpr (kNumRanks == 1) {
             state->head = state->committed_head = state->start_head = 0;
             state->completions = state->completed = 0;
             return;
         }
-        // Initialize each reusable NOP template once.
+        assert(channels != nullptr);
+        constexpr uint32_t kCacheCopyBytes = aligned(static_cast<uint32_t>(sizeof(State<kNumRanks>)), kDataBlockBytes);
+        const uint64_t cache_tag = reinterpret_cast<uint64_t>(channels) ^
+                                   (static_cast<uint64_t>(rank_idx) << 48) ^
+                                   (static_cast<uint64_t>(kNumRanks) << 36) ^
+                                   (static_cast<uint64_t>(core_idx) << 24) ^
+                                   0x5a5a000000000001ull;
+        const bool cache_hit = cache_gm != nullptr and
+                               asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(cache_gm)) == cache_tag;
+        if (cache_hit) {
+            copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(state), cache_gm, 1, kCacheCopyBytes, kCacheCopyBytes,
+                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            notify<PIPE_MTE2, PIPE_S>(kJettyCacheLoad);
+        }
+        // Initialize each reusable NOP template once (overlapped with MTE2 cache DMA on warm rounds).
         for (uint32_t stage_idx = 0; stage_idx < kNumWQEStages; ++ stage_idx) {
             const auto nop = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
             nop[0] = kNopHeader | (5ULL << 16) | (1ULL << 19) | (1ULL << 21);
@@ -65,7 +132,15 @@ struct Jetty {
             for (uint32_t word_idx = 1; word_idx < kNumWQEBBBytes / sizeof(uint64_t); ++ word_idx)
                 nop[word_idx] = 0;
         }
-        assert(channels != nullptr);
+        if (cache_hit) {
+            wait<PIPE_MTE2, PIPE_S>(kJettyCacheLoad);
+            const auto packed_head = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(state->sq_head));
+            state->head = state->committed_head = state->start_head = static_cast<uint32_t>(packed_head);
+            state->completions = static_cast<uint32_t>(packed_head >> 32);
+            state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
+            return;
+        }
+        state->cached_channels = 0;
         const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
@@ -112,6 +187,16 @@ struct Jetty {
                 peer.eid[0] |= static_cast<uint64_t>(context.remoteEID[byte_idx]) << (8 * byte_idx);
                 peer.eid[1] |= static_cast<uint64_t>(context.remoteEID[byte_idx + 8]) << (8 * byte_idx);
             }
+        }
+        if (cache_gm != nullptr) {
+            asc_sync_data_barrier(DSB_UB);
+            copy_ub_to_gm(cache_gm, reinterpret_cast<__ubuf__ uint8_t*>(state), 1, kCacheCopyBytes, kCacheCopyBytes,
+                          asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            notify<PIPE_MTE3, PIPE_S>(kJettyCacheStore);
+            wait<PIPE_MTE3, PIPE_S>(kJettyCacheStore);
+            asc_sync_data_barrier(DSB_DDR);
+            asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(cache_gm), cache_tag);
+            asc_sync_data_barrier(DSB_DDR);
         }
     }
 

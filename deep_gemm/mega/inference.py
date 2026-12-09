@@ -82,8 +82,6 @@ class SymmBuffer:
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
                                         group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
             self.buffer = self.handle.buffer
-            torch.npu.synchronize()
-            dist.barrier(group)
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
             assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
@@ -95,6 +93,9 @@ class SymmBuffer:
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
+        if base is None:
+            torch.npu.synchronize()
+            dist.barrier(group)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""

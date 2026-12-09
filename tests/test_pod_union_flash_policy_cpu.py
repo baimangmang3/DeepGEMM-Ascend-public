@@ -3,11 +3,13 @@
 import ast
 from contextlib import redirect_stdout
 import importlib.util
+import os
 from io import StringIO
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -77,13 +79,38 @@ class FlashCombinePolicyTests(unittest.TestCase):
             skip_baseline_timing=True, measure_timer=False,
             configs=[((5120, 2304), 384, 6, bs, 1, None, 10.0) for bs in (32, 64, 128, 256, 512, 1024)])
         scope['torch'].bf16 = object()
-        with redirect_stdout(StringIO()):
-            scope['test'](0, args)
+        with patch.dict(os.environ):
+            os.environ.pop('DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS', None)
+            with redirect_stdout(StringIO()):
+                scope['test'](0, args)
         self.assertEqual(roots, [(None, 256), ('v5', 1024)])
         hosts = tuple(rank // 8 for rank in range(64))
         self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
-        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
+        self.assertEqual(observed, [(32, None, True), (64, None, True), (128, None, True),
                                     (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
+
+    def test_bs128_uses_urma_v0_with_explicit_fallbacks(self):
+        flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                     experts=384, topk=6, shared=1, low_latency=True)
+        select = policy.select_pod_union_flash_policy
+        selected = select(128, **flash)
+        self.assertEqual(selected, policy.PodUnionFlashPolicy(True, None))
+        self.assertEqual(selected.backend, 'v0')
+        self.assertEqual(select(128, **flash, force_mte=True).backend, 'mte')
+        self.assertEqual(select(128, **(flash | {'low_latency': False})).backend, 'mte')
+        with patch.dict(os.environ, {'DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS': '129'}):
+            self.assertEqual(select(128, **flash).backend, 'mte')
+            self.assertEqual(select(256, **flash).backend, 'v0')
+
+    def test_threshold_override_preserves_large_bs_policy(self):
+        flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                     experts=384, topk=6, shared=1, low_latency=True)
+        select = policy.select_pod_union_flash_policy
+        with patch.dict(os.environ, {'DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS': '256'}):
+            self.assertEqual([select(bs, **flash).backend for bs in (1, 8, 16, 32, 64, 128, 256, 512, 1024)],
+                             ['mte', 'mte', 'mte', 'mte', 'mte', 'mte', 'v0', 'v5', 'v5'])
+            self.assertEqual(select(32, **flash, force_mte=True).backend, 'mte')
+            self.assertEqual(select(32, **(flash | {'ep': 32})).backend, 'mte')
 
     def test_default_is_limited_to_the_supported_shape(self):
         flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
