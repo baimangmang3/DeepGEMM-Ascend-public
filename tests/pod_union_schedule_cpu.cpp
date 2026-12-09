@@ -104,6 +104,25 @@ static void test_task_order(uint32_t phase0, uint32_t total, uint8_t* buffer = n
             assert(count == 1);
 }
 
+static void test_low_latency_lookahead() {
+    constexpr auto& config = kDefaultWorkspace.config;
+    constexpr uint32_t kSharedTokens = 1024;
+    constexpr uint32_t kSharedBlocks = kSharedTokens / layout::BLOCK_M;
+    constexpr uint32_t kLocalL1 = config.get_num_linear1_n_blocks() / deep_gemm::kNumLocalityDomains;
+    constexpr uint32_t kLocalL2 = config.get_num_linear2_n_blocks() / deep_gemm::kNumLocalityDomains;
+    constexpr uint32_t kSharedL1Tasks = kSharedBlocks * config.get_num_shared_linear1_n_blocks() / deep_gemm::kNumLocalityDomains;
+    constexpr uint32_t kSharedL2Tasks = kSharedBlocks * kLocalL2;
+
+    // Two Linear2 waves require two routed Linear1 M-blocks. At exactly one
+    // additional M-block of lookahead, the next task must be Linear2.
+    sched::LinearTaskState state{{3 * kLocalL1, 0, kSharedL1Tasks, kSharedL2Tasks}};
+    sched::BlockPhase phase;
+    const uint32_t task = sched::take_linear_task<kDefaultWorkspace, true>(
+        kSharedTokens, 12, state, 0, phase);
+    assert(phase == sched::BlockPhase::kLinear2);
+    assert(task == 0);
+}
+
 static void test_completion_windows() {
     const uint32_t ring = kConfig.get_num_ring_blocks();
     assert(ring == 48);
@@ -226,8 +245,9 @@ int main() {
                                        std::array{1u, 2u}, std::array{12u, 24u}, std::array{27u, 54u}}) {
         test_task_order(phase0, total);
     }
+    test_low_latency_lookahead();
     test_completion_windows();
-    for (uint32_t bs : {32u, 256u, 512u, 1024u})
+    for (uint32_t bs : {32u, 64u, 128u, 256u, 512u, 1024u})
         test_v4_original_block_sizes(bs, false);
     test_v4_original_block_sizes(0, true);
 }

@@ -723,7 +723,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             bool speculative = false;
             uint32_t streak = 0;
         } pending{};
-        pending.speculative = true;
+        // Small batches cannot amortize a startup miss: probe the first tokens instead of
+        // discarding full-row MTE2/reduce work. Three consecutive hits re-enable speculation.
+        // Keep streaming-first startup for larger batches, where the initial probe is less useful.
+        pending.speculative = num_tokens > layout::BLOCK_M;
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
@@ -946,7 +949,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                                  weight_block_idx * BLOCK_N * (num_k / 2);
 
         const auto prologue_event = is_linear1 ? AIV_GMM1_PROLOGUE_ISSUE : AIV_GMM2_PROLOGUE_ISSUE;
-        // Large-batch mode can yield to reduction between K blocks. Record the
+        // Large-batch streaming mode (!kLowLatency) can yield to reduction between K blocks. Record the
         // individual work units there, not one envelope across the yields.
         uint32_t prologue_trace = 0;
         if constexpr (kLowLatency)
