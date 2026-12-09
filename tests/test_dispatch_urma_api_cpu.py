@@ -65,19 +65,32 @@ class DispatchUrmaApiTest(unittest.TestCase):
             self.make_buffer(dispatch_urma_write=True)
         self.native.SymmBuffer.assert_not_called()
 
-    def test_trace_does_not_change_normal_forward_or_enable_combine(self):
+    def test_trace_and_combine_remain_independent(self):
         base = self.make_buffer(dispatch_urma_write=True)
         run = self.interface.fp8_fp4_mega_moe
         with self.assertRaisesRegex(ValueError, "low_latency=True"):
             run(object(), (), (), base)
-        with self.assertRaisesRegex(ValueError, "Combine MTE"):
-            run(object(), (), (), base, low_latency=True, combine_urma=True)
         with self.assertRaisesRegex(ValueError, "timer"):
             run(object(), (), (), base, low_latency=True, timer=object())
         self.native.fp8_fp4_mega_moe.assert_not_called()
         trace = object()
         run(object(), (), (), base, low_latency=True, dispatch_phase_trace=trace)
-        self.assertIs(self.native.fp8_fp4_mega_moe.call_args.args[-1], trace)
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-5:], (None, False, 0, None, trace))
+        run(object(), (), (), base, low_latency=True, combine_urma=True)
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-5:], (None, True, 0, None, None))
+        run(object(), (), (), base, low_latency=True, combine_urma=True, dispatch_phase_trace=trace)
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-5:], (None, True, 0, None, trace))
+
+    def test_combine_urma_prepares_collectively_on_dispatch_buffer(self):
+        base = self.make_buffer(dispatch_urma_write=True)
+        view = self.make_buffer(base=base)
+        hosts = [r // 8 for r in range(64)]
+        rows = object()
+        base.handle.prepare_combine_urma = Mock(return_value=rows)
+        self.interface.dist.barrier.reset_mock()
+        self.assertIs(view.prepare_combine_urma(hosts), rows)
+        base.handle.prepare_combine_urma.assert_called_once_with(hosts)
+        self.interface.dist.barrier.assert_called_once_with(self.group)
 
     def test_ordinary_timer_remains_supported(self):
         base = self.make_buffer()

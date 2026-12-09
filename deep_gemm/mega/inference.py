@@ -24,7 +24,7 @@ class SymmBuffer:
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
-    EP64 callers can opt in to dispatch_urma_write with low latency and Combine MTE.
+    EP64 callers can opt in to dispatch_urma_write with low latency.
     The default uses MTE Dispatch. A view inherits the Dispatch mode of its base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -137,8 +137,6 @@ class SymmBuffer:
         Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
         """
         assert self.handle is not None
-        if self.dispatch_urma_write:
-            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
         dist.barrier(self.group)
         return rows
@@ -248,7 +246,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
-    Dispatch URMA WRITE also requires explicit low_latency=True and uses Combine MTE.
+    Dispatch URMA WRITE also requires explicit low_latency=True. It supports the
+    standard Combine URMA mode when POD Union is disabled.
     Its optional dispatch_phase_trace uses the shape returned by
     _C.get_dispatch_phase_trace_shape(record_capacity) and the torch.int64 dtype.
     `before_launch` runs after JIT compilation and immediately before the fused
@@ -258,8 +257,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     if sym_buffer.dispatch_urma_write:
         if low_latency is not True:
             raise ValueError('Dispatch URMA WRITE requires low_latency=True')
-        if combine_urma:
-            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
         if timer is not None:
             raise ValueError('Dispatch URMA WRITE uses dispatch_phase_trace in place of timer')
     elif dispatch_phase_trace is not None:

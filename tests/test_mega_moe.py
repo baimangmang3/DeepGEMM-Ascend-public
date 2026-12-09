@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
-from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
+from deep_gemm.mega.pod_union_policy import PodUnionFlashPolicy, select_pod_union_flash_policy
 from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
@@ -394,6 +394,8 @@ def test(local_rank, args):
     dispatch_options = {'dispatch_urma_write': True} if dispatch_urma_write else {}
 
     def select_policy(config):
+        if args.combine_policy == 'urma':
+            return PodUnionFlashPolicy(True, None)
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
@@ -410,9 +412,12 @@ def test(local_rank, args):
 
     if dispatch_urma_write and num_ranks != 64:
         raise ValueError('--dispatch-urma-write requires EP64')
+    if args.combine_policy == 'urma' and num_ranks not in (8, 16, 32, 64):
+        raise ValueError('--combine-policy urma requires EP8/16/32/64')
     policies = {config: select_policy(config) for config in args.configs}
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
+    combine_rows = None
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
     for union_sync in (None, 'v5'):
         layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
@@ -424,7 +429,9 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None, **dispatch_options)
         if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
+            rows = base.prepare_combine_urma(None if num_ranks == args.num_processes == 8 else rank_hosts)
+            if args.combine_policy == 'urma':
+                combine_rows = rows
         bases[union_sync] = base
     mte_base = None
     if dispatch_urma_write and not args.skip_correctness:
@@ -518,6 +525,11 @@ def test(local_rank, args):
                             reference.destroy()
                     if mte_base is not None and local_rank == 0:
                         print('MTE parity=PASS | ', end='', flush=True)
+                    if combine_rows is not None:
+                        total_combine_rows = combine_rows.sum()
+                        dist.all_reduce(total_combine_rows, group=group)
+                        if local_rank == 0:
+                            print(f'Combine URMA rows={total_combine_rows.item()} | ', end='', flush=True)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
@@ -608,10 +620,10 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma'), default='auto',
+                        help='auto-select the Combine backend, force MTE, or force URMA without POD Union')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='use URMA WRITE for EP64 low-latency Dispatch with Combine MTE')
+                        help='use URMA WRITE for EP64 low-latency Dispatch')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='save rank-local raw URMA Dispatch phase records from a separate launch')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
@@ -641,6 +653,8 @@ if __name__ == '__main__':
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.combine_policy == 'urma' and args.low_latency is not True:
+        parser.error('--combine-policy urma requires --low-latency 1')
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')

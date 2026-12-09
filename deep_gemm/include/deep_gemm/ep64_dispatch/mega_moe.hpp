@@ -7,6 +7,9 @@
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 #include <deep_gemm/ep64_dispatch/scheduler.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
+#if DEEP_GEMM_COMBINE_URMA
+#include <deep_gemm/comm/urma.hpp>
+#endif
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -109,6 +112,11 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kReduceInputsEmpty{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutputRowEmpty{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
+#if DEEP_GEMM_COMBINE_URMA
+// Hcomm WriteNbi and commit use MTE3-to-S event 7 for Dispatch.
+constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCombineDoorbellReady{6}, kCombineWqeDone{5};
+constexpr uint32_t kCombineWqeRows = 64;
+#endif
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
@@ -1552,7 +1560,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer,
-                                          __gm__ rmsnorm_type* rms_weight, float rms_eps, PhaseTrace<kTrace>& trace) {
+                                          __gm__ rmsnorm_type* rms_weight, float rms_eps, PhaseTrace<kTrace>& trace
+#if DEEP_GEMM_COMBINE_URMA
+                                          , __gm__ void* combine_channels, __gm__ int32_t* combine_rows
+#endif
+                                          ) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
@@ -1609,8 +1621,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t num_push_stages = kNumPushStagesWithEarlyReduce;
+#else
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+#endif
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -1623,6 +1639,33 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
+#if DEEP_GEMM_COMBINE_URMA
+    static_assert(kLowLatency and deep_gemm::mega_moe::layout::supports_combine_urma(kConfig.num_ranks));
+    using CombineJettyState = deep_gemm::urma::State<kConfig.num_ranks>;
+    constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
+    constexpr uint32_t wqe_addr = aligned(state_addr + static_cast<uint32_t>(sizeof(CombineJettyState)), uint32_t{64});
+    static_assert(wqe_addr + (kCombineWqeRows + 1) * deep_gemm::urma::kNumWQEBBBytes <= ub_ready_sentinel.addr,
+                  "AIV1 Combine URMA scratch exceeds UB");
+    auto* combine_state = reinterpret_cast<__ubuf__ CombineJettyState*>(static_cast<uint64_t>(state_addr));
+    deep_gemm::urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> combine_jetty(
+        combine_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), combine_channels, rank_idx, core_idx);
+    const uint32_t combine_batch_rows = min(num_tokens > 256 ? 32u : kCombineWqeRows, combine_state->sq_depth - 4);
+    const uint32_t combine_initial_head = combine_state->head;
+    const auto retire_combine_urma = [&]() __aicore__ {
+        comm::wait_until([&]() __aicore__ { return combine_jetty.poll() == combine_state->completions; },
+                         [&]() __aicore__ { __asc_aicore::printf("MegaMoE Combine URMA drain timeout: rank=%u core=%u\n", rank_idx, core_idx); });
+        combine_state->start_head = combine_state->head;
+    };
+    const auto submit_combine_urma = [&]() __aicore__ {
+        if (combine_jetty.num_written_wqes == 0)
+            return;
+        combine_jetty.checkpoint_last_write();
+        combine_jetty.flush_stage();
+        notify<PIPE_MTE3, PIPE_S>(kCombineDoorbellReady);
+        wait<PIPE_MTE3, PIPE_S>(kCombineDoorbellReady);
+        combine_jetty.commit();
+    };
+#endif
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
@@ -2521,11 +2564,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
-                not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
-                                                    num_shared_m_blocks + push.pool_block_idx,
-                                                    kConfig.get_num_linear2_n_blocks())))
+        if (push.pool_block_idx == num_routed_m_blocks)
             return;
+        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
+                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+                kConfig.get_num_linear2_n_blocks())) {
+#if DEEP_GEMM_COMBINE_URMA
+            submit_combine_urma();
+#endif
+            return;
+        }
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx)
@@ -2544,14 +2592,31 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
+            const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DEEP_GEMM_COMBINE_URMA
+            if (combine_jetty.has_peer(dst_rank_idx)) {
+                if (combine_jetty.num_written_wqes == 0) {
+                    if (combine_state->head - combine_state->start_head + combine_batch_rows + 4 >= combine_state->sq_depth or
+                        combine_state->completions - combine_state->completed + 1 >= combine_state->cq_depth)
+                        retire_combine_urma();
+                    combine_jetty.begin_stage(combine_state->head);
+                }
+                const uint64_t dst_offset = kWorkspace.combine_input.offset +
+                    static_cast<uint64_t>(combine_m_idx) * kConfig.hidden * sizeof(bfloat16_t);
+                combine_state->head = combine_jetty.write_at(combine_state->head, dst_rank_idx, dst_offset, src,
+                                                              kConfig.hidden * sizeof(bfloat16_t));
+                if (combine_jetty.num_written_wqes == combine_batch_rows)
+                    submit_combine_urma();
+                continue;
+            }
+#endif
 
-            // Load a BF16 output row
+            // Use mapped MTE for self and same-host peers, which have no Combine URMA channel.
             asc_lock(PIPE_MTE2, stage_idx);
             copy_gm_to_ub(ub_push_token[stage_idx], src,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const uint32_t dst_rank_idx = combine_metadata >> 24;
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
@@ -2574,6 +2639,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks))) {
                 const uint64_t sync_begin = trace.now();
+#if DEEP_GEMM_COMBINE_URMA
+                // GMM2 can reuse its source ring only after URMA has read it.
+                submit_combine_urma();
+                retire_combine_urma();
+#endif
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
                 trace.end(PhaseEvent::CombineSync, sync_begin, pool_block_idx, UINT32_MAX, push.pool_block_idx);
             }
@@ -2836,6 +2906,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         drain_deferred_dispatch();
     }
     if constexpr (kLowLatency) {
+#if DEEP_GEMM_COMBINE_URMA
+        submit_combine_urma();
+        retire_combine_urma();
+        wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
+        asc_store_dev(combine_rows + core_idx, static_cast<int32_t>(combine_state->committed_head - combine_initial_head));
+        asc_sync_data_barrier(DSB_DDR);
+#endif
         const uint64_t publish_begin = trace.now();
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
@@ -2872,6 +2949,9 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
 __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                               const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                               layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps,
+#if DEEP_GEMM_COMBINE_URMA
+                                              __gm__ void* combine_channels, __gm__ int32_t* combine_rows,
+#endif
                                               __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity) {
     static_assert(not kDispatchUrmaWritePeerOwner or
         (kDispatchUrmaWriteBatched and kNumRanks <= kNumAICores * (kDispatchUrmaPrioritizeEpilogue ? 2 : 1)));
@@ -2990,7 +3070,11 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kTrace>(
-            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, trace);
+            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, trace
+#if DEEP_GEMM_COMBINE_URMA
+            , combine_channels, combine_rows
+#endif
+        );
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
@@ -3015,14 +3099,22 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kDispatchUrmaPackAfterRecvCounts = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
-                                            layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                            layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps
+#if DEEP_GEMM_COMBINE_URMA
+                                            , __gm__ void* combine_channels, __gm__ int32_t* combine_rows
+#endif
+                                            ) {
     mega_moe_body<kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
                   kLowLatency, kNumMaxProgressBlocks, rmsnorm_type, kRMSNorm, false, kDispatchUrmaWriteBatched,
                   kDispatchUrmaWritePeerOwner, kDispatchUrmaWindow, kDispatchUrmaRouteCache, kDispatchUrmaFirstBlock,
                   kDispatchUrmaReclaimBatches, kDispatchUrmaDirectFirstX, kDispatchUrmaPostOnly,
                   kDispatchUrmaFirstBlockMte, kDispatchUrmaMergePayload, kDispatchUrmaExpertSegments,
                   kDispatchUrmaInterleavePull, kDispatchUrmaPrioritizeEpilogue, kDispatchUrmaPackAfterRecvCounts>(
-        output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps, nullptr, 0);
+        output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps,
+#if DEEP_GEMM_COMBINE_URMA
+        combine_channels, combine_rows,
+#endif
+        nullptr, 0);
 }
 
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
@@ -3038,6 +3130,9 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
 __global__ __mix__(1, 2) void mega_moe_impl_trace(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                                   const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                                   layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps,
+#if DEEP_GEMM_COMBINE_URMA
+                                                  __gm__ void* combine_channels, __gm__ int32_t* combine_rows,
+#endif
                                                   __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity) {
     mega_moe_body<kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
                   kLowLatency, kNumMaxProgressBlocks, rmsnorm_type, kRMSNorm, true, kDispatchUrmaWriteBatched,
@@ -3046,6 +3141,9 @@ __global__ __mix__(1, 2) void mega_moe_impl_trace(__gm__ rmsnorm_type* output, _
                   kDispatchUrmaFirstBlockMte, kDispatchUrmaMergePayload, kDispatchUrmaExpertSegments,
                   kDispatchUrmaInterleavePull, kDispatchUrmaPrioritizeEpilogue, kDispatchUrmaPackAfterRecvCounts>(
         output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps,
+#if DEEP_GEMM_COMBINE_URMA
+        combine_channels, combine_rows,
+#endif
         phase_trace, phase_trace_capacity);
 }
 
