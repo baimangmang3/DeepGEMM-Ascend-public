@@ -1273,6 +1273,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
     if (core_idx == 0) {
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
+        if constexpr (kConfig.dispatch_group_size)
+            asc_store_dev(kWorkspace.dispatch_wave_arrivals.get_ptr(buffer), uint32_t{0});
         if constexpr (kConfig.pod_union_phases)
             asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
@@ -1466,10 +1468,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_m_stride = 1;
         uint32_t src_m_step = 0;
         uint32_t src_m_idx = 0;
-        uint32_t src_rank_idx = 0;
+        uint32_t src_visit = 0;  // Index in the expert's prefix table
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
+    struct DispatchWave {
+        bool block_open = false, awaiting_peers = false;
+        uint32_t begin = 0, end = 0, src_row = 0, visit = 0, target = 0;
+    } wave;
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
@@ -1485,13 +1491,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto consume_src_row = [&]() __aicore__ {
         const uint32_t next = next_src_row(pull.src_m_idx);
         if (next < pull.src_m_idx)
-            pull.src_rank_idx = pull.src_first_rank;
+            pull.src_visit = pull.src_first_rank;
         pull.src_m_idx = next;
     };
 
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
-        if (pull.m_idx_in_block == core_idx) {
+        if (kConfig.dispatch_group_size ? !wave.block_open : pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
@@ -1512,11 +1518,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
                 pull.valid_m = rows.end;
                 pull.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
-                if (pull.m_idx_in_block < pull.valid_m) {
+                if constexpr (kConfig.dispatch_group_size) {
+                    wave.begin = rows.begin;
+                    if (rows.begin < rows.end)
+                        wave.src_row = rows.src_prefix + expert_m_begin + rows.begin - rows.expert_group_begin;
+                    pull.src_prefix = rows.src_prefix;
+                    pull.src_count = rows.group_tokens;
+                    pull.src_first_rank = rows.first_src_rank;
+                } else if (pull.m_idx_in_block < pull.valid_m) {
                     constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
                     pull.src_count = rows.group_tokens;
                     pull.src_prefix = rows.src_prefix;
-                    pull.src_first_rank = pull.src_rank_idx = rows.first_src_rank;
+                    pull.src_first_rank = pull.src_visit = rows.first_src_rank;
                     pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
                         buffer, v4_group * kLocalExperts + pull.expert.local_expert_idx));
                     const uint32_t row = expert_m_begin + pull.m_idx_in_block - rows.expert_group_begin;
@@ -1527,30 +1540,62 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 pull.src_count = pull.expert.num_expert_tokens;
                 pull.src_prefix = pull.expert.src_m_begin;
                 pull.src_first_rank = pull.expert.first_src_rank;
-                if (expert_m_begin == 0) {
-                    const uint32_t stride_idx = pull.expert.phase_major ? pull.expert.expert_visit : pull.expert.local_expert_idx;
-                    pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, stride_idx));
-                    if (pull.expert.phase_major)
-                        pull.src_rank_idx = pull.src_first_rank;
-                    pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
+                if constexpr (kConfig.dispatch_group_size) {
+                    wave.begin = 0;
+                    wave.src_row = pull.src_prefix + expert_m_begin;
+                } else {
+                    if (expert_m_begin == 0) {
+                        const uint32_t stride_idx = pull.expert.phase_major ? pull.expert.expert_visit : pull.expert.local_expert_idx;
+                        pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, stride_idx));
+                        if (pull.expert.phase_major)
+                            pull.src_visit = pull.src_first_rank;
+                        pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
+                    }
+                    pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
+                    if (pull.src_visit != pull.src_first_rank and
+                        pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_visit - 1])
+                        pull.src_visit = pull.src_first_rank;
                 }
-                pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
-                if (pull.src_rank_idx != pull.src_first_rank and
-                    pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
-                    pull.src_rank_idx = pull.src_first_rank;
+            }
+            if constexpr (kConfig.dispatch_group_size) {
+                wave.visit = pull.src_first_rank;
+                wave.end = wave.begin;
+                wave.block_open = true;
             }
         }
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+        uint32_t issue_end = pull.valid_m;
+        if constexpr (kConfig.dispatch_group_size) {
+            if (wave.awaiting_peers) {
+                if (asc_load_dev(kWorkspace.dispatch_wave_arrivals.get_ptr(buffer)) < wave.target)
+                    return;  // Keep epilogue and Combine runnable while other AIV1s finish.
+                wave.awaiting_peers = false;
+                wave.src_row += wave.end - wave.begin;
+                wave.begin = wave.end;
+            }
+            if (wave.begin == wave.end && wave.begin < pull.valid_m) {
+                while (wave.src_row >= pull.src_m_end[wave.visit])
+                    ++wave.visit;
+                const uint32_t last = kConfig.dispatch_wave_last(rank_idx, wave.visit);
+                wave.end = min(pull.valid_m, wave.begin + pull.src_m_end[last] - wave.src_row);
+                pull.m_idx_in_block = sched::get_owner_first_row(wave.begin, core_idx);
+                pull.src_visit = wave.visit;
+                pull.src_m_idx = wave.src_row - pull.src_prefix + pull.m_idx_in_block - wave.begin;
+                pull.src_m_step = kNumAICores % pull.src_count;
+            }
+            issue_end = wave.end;
+        }
+        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < issue_end; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = pull.stage_idx;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
-            while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
-                ++ pull.src_rank_idx;
-            const uint32_t src_rank_idx = pull.src_rank_idx;
-            const uint32_t peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
+            while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_visit])
+                ++pull.src_visit;
+            const uint32_t visit = pull.src_visit;
+            const uint32_t src_rank_idx = kConfig.dispatch_peer(rank_idx, visit);
+            const uint32_t peer_begin = visit == 0 ? 0 : pull.src_m_end[visit - 1] - pull.src_prefix;
             const uint32_t src_slot_idx = pull.src_m_idx - peer_begin;
 
             consume_src_row();
@@ -1581,9 +1626,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
                 if constexpr (kConfig.num_input_sf_pairs * sizeof(int16_t) % kNumUBAlignmentBytes == 0) {
                     if (pull.pool_block_idx < num_first_wave_blocks and
-                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kNumPullStages) and
+                        dispatch_pair_room(m_idx_in_block, issue_end, kNumAICores, stage_idx, kNumPullStages) and
                         pull.src_m_step != 0 and
-                        dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx] - pull.src_prefix)) {
+                        dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[visit] - pull.src_prefix)) {
                         const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                             meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
                                 pull.src_m_idx - peer_begin, layout::kNumFastSrcSlotsPerExpert));
@@ -1595,7 +1640,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             if (src_token_stride != 0) {
                                 wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
                                 asc_store_dev(second_ptr, uint64_t{0});
-                                pull.src_rank_idx = src_rank_idx;
+                                pull.src_visit = visit;
                                 consume_src_row();
                                 pull.m_idx_in_block += kNumAICores;
                                 ++step_idx;
@@ -1655,7 +1700,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 store_route(pool_m_idx + kNumAICores, second_metadata);
         }
 
+        if constexpr (kConfig.dispatch_group_size) {
+            if (wave.begin < wave.end && pull.m_idx_in_block >= wave.end) {
+                // The MTE3 store depends on the remote MTE2 read. Drain before
+                // counting this owner, including owners with zero rows in the wave.
+                wait_for_stores();
+                asc_atomic_add(kWorkspace.dispatch_wave_arrivals.get_ptr(buffer), uint32_t{1});
+                wave.target += kNumAICores;
+                wave.awaiting_peers = true;
+                return;
+            }
+        }
         if (pull.m_idx_in_block >= pull.valid_m) {
+            wave.block_open = false;
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
@@ -2193,7 +2250,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
-          bool kRMSNorm = false, bool kTimer = false, uint32_t kPodUnionSync = 0, bool kInterleaveNZ = false>
+          bool kRMSNorm = false, bool kTimer = false, uint32_t kPodUnionSync = 0, bool kInterleaveNZ = false,
+          uint32_t kDispatchGroupSize = 0>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -2204,7 +2262,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                                             ) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
-         static_cast<layout::PodUnionSync>(kPodUnionSync)},
+         static_cast<layout::PodUnionSync>(kPodUnionSync), kDispatchGroupSize},
         kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());

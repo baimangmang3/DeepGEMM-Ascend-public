@@ -42,8 +42,10 @@ def prepare_code(args, output):
     revision = subprocess.check_output(['git', '-C', args.repo, 'rev-parse', '--verify', 'HEAD^{commit}'],
                                        text=True).strip()
     cache = Path(args.run_dir) / 'code'
-    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision,
-                          args.python, str(cache)])
+    package_args = ['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision, args.python, str(cache)]
+    if args.dispatch_group_size is not None:
+        package_args.append(str(args.dispatch_group_size))
+    package = shlex.join(package_args)
     if args.env_file:
         package = f'source {shlex.quote(args.env_file)} && {package}'
     log = output / 'package.log'
@@ -117,6 +119,8 @@ def launch(args, output, code):
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
+            if len(args.hosts) == 1 and args.dispatch_group_size is not None:
+                test += ['--dispatch-group-size', str(args.dispatch_group_size)]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -283,6 +287,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--dispatch-group-size', type=int, choices=(0, 1, 2, 4, 8, 16, 32, 64, 128, 256),
+                        help='UBMEM Dispatch ranks per contiguous domain; 0 selects flat Dispatch')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')

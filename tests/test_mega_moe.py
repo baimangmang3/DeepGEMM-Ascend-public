@@ -543,6 +543,9 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
+    dispatch_file = Path(__file__).with_name('ep64-dispatch-group-size')
+    parser.add_argument('--dispatch-group-size', type=int, choices=(0, 1, 2, 4, 8, 16, 32, 64, 128, 256),
+                        default=int(dispatch_file.read_text()) if dispatch_file.is_file() else None)
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
@@ -563,6 +566,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.dispatch_group_size is not None:
+        os.environ['DG_MEGA_MOE_DISPATCH_GROUP_SIZE'] = str(args.dispatch_group_size)
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:

@@ -46,12 +46,17 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Group width describes physical locality; communicator size alone cannot determine it.
+    const auto group_size = deep_jit::get_env<int>("DG_MEGA_MOE_DISPATCH_GROUP_SIZE", 0);
+    const auto span = config.pod_union_phases || config.pod_union_fixed_m ? config.get_pod_union_group_ranks() : config.num_ranks;
+    DJ_HOST_ASSERT(group_size == 0 || (group_size > 0 && (group_size & (group_size - 1)) == 0 &&
+        group_size <= span && span % group_size == 0), "Invalid Dispatch group size {} for rank span {}", group_size, span);
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -60,7 +65,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz);
+        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz, group_size);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)

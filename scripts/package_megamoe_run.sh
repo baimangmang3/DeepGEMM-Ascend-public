@@ -25,7 +25,16 @@ print(sysconfig.get_config_var("SOABI"), platform.machine(), torch.__version__, 
       os.getenv("CC"), os.getenv("CXX"), os.getenv("CXXFLAGS"), os.getenv("CPATH"))')
 native=$( { echo "$abi"; git rev-parse "$revision:csrc" "$revision:deep_gemm/include" "$revision:setup.py" \
     "$revision:scripts/generate_pyi.py" "$revision:third-party/deep-jit" "$revision:third-party/magic_enum"; } | sha256sum | cut -c1-64 )
-snapshot="$cache/$revision-$native"
+group_size=${5:-}
+case "$group_size" in
+    ''|0|1|2|4|8|16|32|64|128|256) ;;
+    *) echo "Invalid dispatch group size: $group_size" >&2; exit 2 ;;
+esac
+variant=$native
+if [[ -n "$group_size" ]]; then
+    variant=$(printf '%s\n' "$native" "dispatch-group-size=$group_size" | sha256sum | cut -c1-64)
+fi
+snapshot="$cache/$revision-$variant"
 if [[ -f "$snapshot.tar.gz" && -d "$snapshot" ]]; then
     echo "$snapshot"
     exit 0
@@ -35,6 +44,9 @@ tmp=$(mktemp -d "$cache/.prepare.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/src"
 git archive "$revision" | tar -x -C "$tmp/src"
+if [[ -n "$group_size" ]]; then
+    printf '%s\n' "$group_size" > "$tmp/src/tests/ep64-dispatch-group-size"
+fi
 ext=$("$python" -c 'import sysconfig; print("_C" + sysconfig.get_config_var("EXT_SUFFIX"))')
 lib="$cache/native-$native/deep_gemm/$ext"
 if [[ ! -f "$lib" ]]; then

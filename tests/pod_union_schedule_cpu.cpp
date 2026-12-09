@@ -212,7 +212,42 @@ static void test_v5_lag() {
     }
 }
 
+static void test_dispatch_mesh(layout::PodUnionSync mode, uint32_t width) {
+    const layout::Config config{64, 384, 1, 1024, 6, 5120, 2304, mode, width};
+    for (uint32_t dst = 0; dst < config.num_ranks; ++dst) {
+        std::array<bool, 64> seen{};
+        for (uint32_t visit = 0; visit < config.num_ranks;) {
+            const auto last = config.dispatch_wave_last(dst, visit);
+            assert(visit <= last && last < config.num_ranks);
+            for (; visit <= last; ++visit) {
+                const auto src = config.dispatch_peer(dst, visit);
+                assert(src < seen.size() && !seen[src]);
+                seen[src] = true;
+                if (mode != layout::PodUnionSync::kOff)
+                    assert(src / 32 == visit / 32);
+                if (src / width != dst / width)
+                    assert(last == visit);
+                else
+                    assert(last - visit < 8);
+            }
+        }
+    }
+    // At a given remote step, receivers within a Union half read distinct peers.
+    const uint32_t span = mode == layout::PodUnionSync::kOff ? 64 : 32;
+    for (uint32_t visit = 0; visit < 64; ++visit) {
+        std::array<bool, 64> seen{};
+        for (uint32_t dst = 0; dst < span; ++dst) {
+            const auto src = config.dispatch_peer(dst, visit);
+            assert(!seen[src]);
+            seen[src] = true;
+        }
+    }
+}
+
 int main() {
+    for (auto mode : {layout::PodUnionSync::kOff, layout::PodUnionSync::kV3, layout::PodUnionSync::kV5})
+        for (uint32_t width : {1u, 2u, 4u, 8u, 16u, 32u})
+            test_dispatch_mesh(mode, width);
     test_v5_lag();
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
         test_source_groups<kWorkspace>(rank, false);

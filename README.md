@@ -196,6 +196,26 @@ EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关�
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
+在按节点连续编号、每节点 8 卡的 EP64 上，可用以下命令开启 UBMEM 分层 FullMesh Dispatch：
+
+```bash
+bash scripts/pull_and_run_megamoe_ep64.sh --timer 0 --dispatch-group-size 8
+```
+
+将组宽改成 `0` 即可对照默认的平坦 Dispatch。多机启动器将显式组宽写入本次测试快照，
+所有 worker 使用同一值。每个目的 rank 先直接拉取本域的 token 和 scale，同一轮最多访问
+8 个本域 peer；跨域按目的 rank 错开来源，每轮只读一个远端 peer。本 rank 的 AIV1 完成本轮读取后
+才开始下一轮。路由计数和 token 索引仍提前发布，用于跳过零长度 peer 并定位源 token。
+Union V2–V5 优先遵循原有阶段，在各自的源 rank 半区内应用该顺序。
+Combine 仍由上表的策略选择。参考 [A3 HCCL AlltoAllV Direct FullMesh 实现](https://gitcode.com/cann/hcomm/blob/76342418fd3f3452e62983310dc9fca2fdc2d2fa/src/legacy/ascend910/algorithm/base/alg_template/temp_alltoallv/alltoallv_direct_fullmesh.cc)。
+
+模型和测试均可在所有 worker 的环境中设置 `DG_MEGA_MOE_DISPATCH_GROUP_SIZE`。设为 `0`
+可用原有平坦 Dispatch 做同参数对照。设为 `2/4/8/16` 等 2 的幂时，组宽须整除 EP 大小，
+开启 Union 时还须整除半区大小。该值表示物理上相邻的一组连续 EP rank，请按实际拓扑设置；
+非连续映射可用 `0`。严格限制跨域并发可能增加短消息的同步开销。在两机 EP16、每域 8 卡、
+BS256、uniform、LL、MTE Combine 的一组 30 轮实测中，整算子最慢 rank 的 P50 从
+213.94 µs 增至 447.71 µs。请按目标拓扑和 BS 实测选路。
+
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 

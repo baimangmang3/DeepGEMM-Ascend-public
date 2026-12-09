@@ -97,6 +97,7 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    uint32_t dispatch_group_size = 0;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
@@ -120,6 +121,25 @@ struct Config {
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
 
     constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
+
+    // Prefixes are in visit order. Keep each physical Union half in its original
+    // interval so all phase counts and fixed-M segment boundaries remain valid.
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t dispatch_peer(uint32_t dst, uint32_t visit) const {
+        if (!dispatch_group_size)
+            return visit;
+        const uint32_t span = pod_union_phases || pod_union_fixed_m ? get_pod_union_group_ranks() : num_ranks;
+        const uint32_t groups = span / dispatch_group_size;
+        const uint32_t group = (dst / dispatch_group_size % groups + groups - visit % span / dispatch_group_size) % groups;
+        const uint32_t lane = (dst % dispatch_group_size + dispatch_group_size - visit % dispatch_group_size) % dispatch_group_size;
+        return visit / span * span + group * dispatch_group_size + lane;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint32_t dispatch_wave_last(uint32_t dst, uint32_t visit) const {
+        if (dispatch_peer(dst, visit) / dispatch_group_size != dst / dispatch_group_size)
+            return visit;
+        const uint32_t width = dispatch_group_size < 8 ? dispatch_group_size : 8;
+        return visit + width - 1 - visit % width;
+    }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -267,6 +287,8 @@ public:
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    // Fits in the existing alignment gap before the Jetty cache; shared by all local AIV1s.
+    Buffer<uint32_t> dispatch_wave_arrivals{next_offset, 1};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};

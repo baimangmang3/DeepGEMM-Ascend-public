@@ -274,9 +274,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         uint32_t carry = 0, num_src_ranks = 0;
         uint32_t first_group_tokens = 0, first_group_src_ranks = 0;
         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
-            const uint32_t src_rank_idx = src_rank_begin + thread_idx;
+            const uint32_t visit = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
-            if (src_rank_idx < kConfig.num_ranks) {
+            if (visit < kConfig.num_ranks) {
+                const uint32_t src_rank_idx = kConfig.dispatch_peer(rank_idx, visit);
                 const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
                     kWorkspace.expert_recv_count.get_ptr(buffer,
                         meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
@@ -309,17 +310,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     first_group_src_ranks = num_src_ranks;
                 }
             }
-            if (src_rank_idx < kConfig.num_ranks)
-                src_m_end_ptr[src_rank_idx] = prefix;
+            if (visit < kConfig.num_ranks)
+                src_m_end_ptr[visit] = prefix;
         }
         if (thread_idx == 0) {
             if constexpr (kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
                 const bool own_first_group = rank_idx < kConfig.get_pod_union_group_ranks();
                 const uint32_t phase0_tokens = own_first_group ? first_group_tokens : carry - first_group_tokens;
-                const uint32_t phase0_sources = own_first_group ? first_group_src_ranks : num_src_ranks - first_group_src_ranks;
-                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(phase0_tokens, phase0_sources);
-                *kWorkspace.expert_src_m_stride.get_ptr(buffer, kNumExpertsPerRank + local_expert_idx) =
-                    get_src_m_stride(carry - phase0_tokens, num_src_ranks - phase0_sources);
+                if constexpr (!kConfig.dispatch_group_size) {
+                    const uint32_t phase0_sources = own_first_group ? first_group_src_ranks : num_src_ranks - first_group_src_ranks;
+                    *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(phase0_tokens, phase0_sources);
+                    *kWorkspace.expert_src_m_stride.get_ptr(buffer, kNumExpertsPerRank + local_expert_idx) =
+                        get_src_m_stride(carry - phase0_tokens, num_src_ranks - phase0_sources);
+                }
                 if constexpr (kConfig.pod_union_phases) {
                     const uint32_t phase0_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(phase0_tokens);
                     contributed_phase0_blocks += phase0_blocks;
@@ -328,7 +331,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
                 }
             } else {
-                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
+                if constexpr (!kConfig.dispatch_group_size)
+                    *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
                 num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
             }
             if (cumulative_local_expert_recv_stats != nullptr)
@@ -367,7 +371,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto ub_src_m_end = ub_expert_src_m_end + local_expert_idx * kConfig.src_m_end_ub_stride;
             const uint32_t num_expert_tokens = ub_src_m_end[kConfig.num_ranks - 1];
             if (num_expert_tokens == 0) continue;
-            const uint32_t src_m_stride = asc_ldcg(kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx));
+            const uint32_t src_m_stride = kConfig.dispatch_group_size ? 1 : asc_ldcg(kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx));
             // Match ExpertCursor: distribute M fracs across M-blocks
             const uint32_t num_expert_m_blocks = simt::ceil_div(num_expert_tokens, layout::BLOCK_M);
             const uint32_t num_m_fracs = simt::ceil_div(num_expert_tokens, FRAC_MN);
@@ -377,10 +381,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 const uint32_t m_frac_idx = m_idx / FRAC_MN;
                 const uint32_t expert_m_block_idx = m_frac_idx < num_larger_m_blocks * (num_m_fracs_per_block + 1) ?
                     m_frac_idx / (num_m_fracs_per_block + 1) : (m_frac_idx - num_larger_m_blocks) / num_m_fracs_per_block;
-                const uint32_t src_m_idx = static_cast<uint64_t>(m_idx) * src_m_stride % num_expert_tokens;
-                uint32_t src_rank_idx = 0;
-                while (src_m_idx >= ub_src_m_end[src_rank_idx]) ++ src_rank_idx;
-                const uint32_t src_slot_idx = src_m_idx - (src_rank_idx ? ub_src_m_end[src_rank_idx - 1] : 0);
+                const uint32_t src_m_idx = kConfig.dispatch_group_size ? m_idx : static_cast<uint64_t>(m_idx) * src_m_stride % num_expert_tokens;
+                uint32_t visit = 0;
+                while (src_m_idx >= ub_src_m_end[visit]) ++visit;
+                const uint32_t src_slot_idx = src_m_idx - (visit ? ub_src_m_end[visit - 1] : 0);
+                const uint32_t src_rank_idx = kConfig.dispatch_peer(rank_idx, visit);
                 const uint64_t token_metadata = *kWorkspace.src_token_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(local_expert_idx, src_rank_idx, src_slot_idx));
                 const auto src_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets);
