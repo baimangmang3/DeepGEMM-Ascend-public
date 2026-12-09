@@ -213,6 +213,54 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['slowest_rank_us']['p50'], 61.)
         self.assertEqual([r['slowest_rank'] for r in result['iterations']], [1, 1])
 
+    def test_ep64_forwards_combine_exports_to_all_workers_without_env_file(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import os
+        import shlex
+        import sys
+        from unittest.mock import Mock, patch
+
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_combine_env', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        exports = {
+            'DG_MEGA_MOE_LL_COMBINE': 'mxfp8',
+            'DG_LL_FP8_COMBINE': '1',
+            'DG_LL_COMBINE_GMM2_QUANT': '1',
+            'DG_LL_COMBINE_CACHE_SCALES': '1',
+        }
+        hosts = [f'192.0.2.{node}' for node in range(1, 9)]
+        cli = ['runner', '--timer', '0', '--hosts', *hosts]
+        job = Mock()
+        job.poll.return_value = 0
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(sys, 'argv', cli), \
+                    patch.dict(os.environ, exports, MEGAMOE_EP64_RESTRICTED_SSH='0', HCCL_IF_IP=hosts[0]), \
+                    patch.object(runner, 'DEPLOYMENT', root / 'uninstalled'), patch.object(Path, 'cwd', return_value=root), \
+                    patch.object(runner.signal, 'signal'), patch.object(runner, 'prepare_code', return_value=root), \
+                    patch.object(runner, 'verify'), patch.object(runner.subprocess, 'Popen', return_value=job) as popen, \
+                    patch.object(runner.subprocess, 'run'), redirect_stdout(StringIO()):
+                runner.main()
+            config_file, = root.glob('*/config.json')
+            config = json.loads(config_file.read_text())
+        self.assertIsNone(config['env_file'])
+        self.assertEqual(popen.call_count, len(hosts))
+        for key, value in exports.items():
+            self.assertEqual(config['combine_env'][key], value)
+        for node, call in enumerate(popen.call_args_list):
+            command = call.args[0][-1]
+            if node != 0:
+                command = shlex.split(command)[-1]
+            worker = shlex.split(next(line for line in command.splitlines() if line.startswith('setsid ')))
+            env = worker[:worker.index(config['python'])]
+            self.assertIn(f'RANK={node}', env)
+            for key, value in exports.items():
+                self.assertIn(f'{key}={value}', env)
+            self.assertNotIn(f'HCCL_IF_IP={hosts[0]}', env)
+
     def test_fused_clock_callback_without_timer_reset_or_double_alignment(self):
         from contextlib import contextmanager
         from types import MethodType, SimpleNamespace

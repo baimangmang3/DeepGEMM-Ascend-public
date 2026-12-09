@@ -264,6 +264,8 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
 
+可在 node0 直接 export MXFP8 Combine 开关。启动器将显式设置的开关传给所有 worker，优先于环境文件里的同名设置，并在 `config.json` 的 `combine_env` 中记录。HCCL 网卡和地址由各节点的 worker 环境配置。
+
 已安装 `/opt/deepgemm-ep64` 的容器可从任意 checkout 运行一键脚本。入口复用容器部署的运行锁、空闲卡预检、worker 环境和 SSH 包装器。源码取自当前 checkout，快照使用部署的运行缓存。未安装该容器部署时，入口使用常规的 SSH 启动方式。`config.json` 记录源码目录和运行缓存目录，`code_sync.json` 记录实际分发的提交。
 
 - `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
