@@ -15,6 +15,10 @@ constexpr layout::Workspace kV2Workspace{kV2Config};
 constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV4}};
 constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
+static_assert(kV5Workspace.pod_lag_arrivals.offset == kV5Workspace.pod_v4_schedule_ready.offset + deep_gemm::kDataBlockBytes);
+static_assert(kV5Workspace.pod_lag_arrivals.offset + layout::kNumPodLagBarriers * deep_gemm::kDataBlockBytes
+              == kV5Workspace.pod_v4_segments.offset);
+static_assert(kV5Workspace.pod_v4_segments.offset == kV4Workspace.pod_v4_segments.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};

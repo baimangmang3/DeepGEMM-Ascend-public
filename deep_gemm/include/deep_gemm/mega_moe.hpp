@@ -1277,6 +1277,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
             asc_store_dev(kWorkspace.pod_phase0_drained.get_ptr(buffer), uint32_t{0});
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5)
+            for (uint32_t phase = 0; phase < layout::kNumPodLagBarriers; ++phase)
+                asc_store_dev(kWorkspace.pod_lag_arrivals.get_ptr(buffer, phase), uint32_t{0});
         if constexpr (kConfig.pod_union_fixed_m)
             asc_store_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer), uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
@@ -1433,23 +1436,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool v4_mixed = false;
     uint32_t lag_split = 0;
     auto lag_phase = layout::PodLagPhase::kD1;
+    bool lag_arrival_queued = false;
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
-        // FIX has retired; only the other stages need to follow MTE3 stores.
-        if (stage == layout::kLinear2Ready) {
-            asc_atomic_add(progress, uint32_t{1});
-            return;
-        }
+    const auto enqueue_mte3_increment = [&](__gm__ uint32_t* counter) __aicore__ {
         asc_sync_data_barrier(DSB_DDR);
-        // MTE3 orders payload stores before the progress atomic
+        // Publish after preceding payload stores, without a scalar wait for MTE3.
         asc_sync_pipe(PIPE_MTE3);
         asc_set_atomic_add_int32();
-        copy_ub_to_gm(progress, ub_progress_delta.ptr(), 1, ub_progress_delta.shape_n, kNumUBAlignmentBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+        copy_ub_to_gm(counter, ub_progress_delta.ptr(), 1, ub_progress_delta.shape_n, kNumUBAlignmentBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
         asc_set_atomic_none();
+    };
+    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        if (stage == layout::kLinear2Ready)
+            asc_atomic_add(progress, uint32_t{1});  // FIX has already retired.
+        else
+            enqueue_mte3_increment(progress);
     };
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
@@ -2016,10 +2021,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not finished)
             return;
 
-        // 沿用 V2 的单 AIV1 排空。其他 AIV1 的阶段独立推进。
-        close_sched_poll();
-        TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
-        drain_group();
+        const auto arrived = kWorkspace.pod_lag_arrivals.get_ptr(buffer, static_cast<uint32_t>(lag_phase));
+        if (not lag_arrival_queued) {
+#if DEEP_GEMM_COMBINE_URMA
+            submit_urma(true);
+            if (jetty.poll() != jetty_state->completions)
+                return;
+            jetty_state->start_head = jetty_state->head;
+#endif
+            enqueue_mte3_increment(arrived);
+            lag_arrival_queued = true;
+        }
+        // Return to SwiGLU between polls. The current phase limits keep communication frozen.
+        if (asc_load_dev(arrived) != kNumAICores)
+            return;
+        asc_sync_data_barrier(DSB_DDR);
+        lag_arrival_queued = false;
         lag_phase = static_cast<PodLagPhase>(static_cast<uint32_t>(lag_phase) + 1);
     };
 

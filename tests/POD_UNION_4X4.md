@@ -33,7 +33,7 @@
 
 ## V5 延后组内 Combine
 
-`union_sync='v5'` 复用 V4 的 workspace。两组来源都能填成整块、两组都非空、所有 routed M-block 能放入现有 48 槽 ring 时启用延后写回。BS512、1024 的 balanced 用例符合这些条件。每个 rank 先拉完本组 D1，期间允许同组 C1。D1 发完后暂停 C1，排空换到 D2。D2 发完后排空，再补 C1。C1 发完后排空，最后发 C2。每个 AIV1 排空自己的 MTE 和 URMA 后即可换组，不同 AIV1 可以错相。
+`union_sync='v5'` 复用 V4 的 workspace。两组来源都能填成整块、两组都非空、所有 routed M-block 能放入现有 48 槽 ring 时启用延后写回。BS512、1024 的 balanced 用例符合这些条件。每个 rank 先拉完本组 D1，期间允许同组 C1。D1 发完后暂停 C1，排空换到 D2。D2 发完后排空，再补 C1。C1 发完后排空，最后发 C2。D1、D2、C1 三个阶段各有一个本 rank 的到达计数。每个 AIV1 在阶段末提交剩余的 URMA WQE，轮询到 CQ 完成后，通过 MTE3 在本核已发出的写入之后对计数加一。计数达到本 rank 的 AIV1 数量才放行下一阶段的通信。等待 CQ 或其他核期间，调度器仍处理已就绪的 SwiGLU。不同 rank 各自推进。
 
 BS32、256 的 balanced 用例沿用 V4 混合块，保留原块大小和有效行数，顺序为 D1 → D2/C2 → C1。两组边界不对齐或总块数超过 ring 时也沿用 V4 有界调度。
 

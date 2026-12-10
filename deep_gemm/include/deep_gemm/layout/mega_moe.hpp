@@ -74,6 +74,7 @@ static constexpr __aicore__ __attribute__((always_inline)) ExpertBlockRows get_e
 
 constexpr uint32_t kPodUnionMixed = 2;
 enum class PodLagPhase : uint32_t { kD1, kD2, kC1, kC2 };
+constexpr uint32_t kNumPodLagBarriers = static_cast<uint32_t>(PodLagPhase::kC2);
 struct PodLagLimits { uint32_t pull, push; };
 static constexpr __aicore__ __attribute__((always_inline)) PodLagLimits get_pod_lag_limits(PodLagPhase phase, uint32_t split, uint32_t blocks) {
     if (phase == PodLagPhase::kD1)
@@ -271,7 +272,9 @@ public:
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
-    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
+    // One sector: schedule word, followed by one MTE3 atomic block per V5 Lag boundary.
+    Buffer<uint32_t, kDataBlockBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u, kL2SectorBytes};
+    Buffer<uint32_t, kDataBlockBytes> pod_lag_arrivals{next_offset, config.pod_union_sync == PodUnionSync::kV5 ? kNumPodLagBarriers : 0u};
     // 高位为流量组，低 24 位为当前连续段的结束 block。
     Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
