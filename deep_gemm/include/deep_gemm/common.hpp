@@ -79,6 +79,7 @@ inline constexpr uint32_t L0BSizeBytes = 64 * 1024;   // L0B
 inline constexpr uint32_t L0CSizeBytes = 256 * 1024;  // L0C (fp32 accumulator)
 inline constexpr uint32_t UBSizeBytes = 256 * 1024;   // UB
 inline constexpr uint64_t L2CacheSizeBytes = 128ull * 1024 * 1024;  // L2 cache
+inline constexpr uint32_t kSymBufferAlignmentBytes = 512;
 inline constexpr uint32_t kDataBlockBytes = 32;
 inline constexpr uint32_t kDCacheLineBytes = 64;
 inline constexpr uint32_t kL2SectorBytes = 128;

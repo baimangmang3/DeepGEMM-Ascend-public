@@ -176,7 +176,7 @@ struct Jetty {
             assert(peer_channel->remoteBufferNum == 1);
             const auto remote = peer_channel->remoteBufferAddr[0].bufferInfo.rma;
             const auto context = peer_channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
-            assert(remote.addr != 0 and remote.size != 0);
+            assert(remote.addr != 0 and remote.size != 0 and remote.addr % kSymBufferAlignmentBytes == 0);
             peer.tp_token = static_cast<uint64_t>(context.tpID) | (1ULL << 24) |
                             (static_cast<uint64_t>(remote.protectionInfo.memInfo.ub.tokenId) << 32);
             peer.token_value = remote.protectionInfo.memInfo.ub.tokenValue;

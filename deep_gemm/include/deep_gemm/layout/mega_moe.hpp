@@ -22,7 +22,7 @@ constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
 using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
-constexpr uint64_t kNumBufferAlignmentBytes = 512;
+constexpr uint64_t kNumBufferAlignmentBytes = kSymBufferAlignmentBytes;
 // Fixed per-core URMA Jetty state cache slot (aligned to 128B L2 sectors; covers up to 64 ranks)
 constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
