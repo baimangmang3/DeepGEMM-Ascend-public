@@ -1,14 +1,13 @@
-# 推理模型替换 MegaMoE 指南
+# DeepInfer 整网接入 MegaMoE
 
-适用于已接入原仓 `deep_gemm` 的推理模型。目标是在同一个 Python worker 中用原仓执行 GEMM、Attention、Gate 等算子，用 `deep_gemm_pod` 执行 baimangmang3 的 Ascend MegaMoE。本分支只在打包时将现有 `deep_gemm/` 源码映射为 `deep_gemm_pod`，并在构建目录中筛选 MegaMHC、MegaMoE 及其依赖。仓库源码和原有接口保持完整。
-
-**EP64 低延迟 decode 的所有 BS 均固定使用 URMA V0 Combine。** 小 BS、非标准行数和大桶都用同一套配置。使用本分支构建的 wheel 时，在模型里用 `import deep_gemm_pod`，然后按[第 4 节](#urma-combine)创建 buffer、建链和调用。
+本指南适用于 `develop/ll-urma-v0`，以 DeepSeek V4.1 Flash 的 NPU W4A8 路径为例。**decode 时各 EP rank 传 `low_latency=True` 即可**。根 buffer 在初始化时按进程组拓扑准备通信通道，所有进入 LL 的 batch 均使用 URMA V0 Combine，包括 BS 512、1024 和各 rank 实际 BS 不同的情况。
 
 ## 1. 将 POD 安装到模型 worker 的 Python 环境
 
 在本分支根目录使用现有 `setup.py` 出包。构建容器需已配置与目标 worker 匹配的 CANN、torch、torch_npu，以及 `setuptools`、`wheel`、`tree-sitter`、`tree-sitter-cpp` 和支持 C++20 `<format>` 的编译器。
 
 ```bash
+git switch develop/ll-urma-v0
 git submodule update --init third-party/deep-jit third-party/magic_enum
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 DG_USE_LOCAL_VERSION=0 python setup.py bdist_wheel
@@ -60,43 +59,51 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 
 **Buffer 必须从分配到消费都属于同一个库。** POD 有自己的原生 `SymmBuffer` 类型。已有 EP process group 可以直接传给 POD。若管理器同时缓存原仓和 POD 的 buffer，应按后端分别缓存，POD view 的 `base=` 只能取自 POD。量化应写入当前 POD buffer 的 `x/x_sf`，Gate 应写入同一 buffer 的 `topk_idx/topk_weights`，随后把这个 buffer 传给 POD forward。只换 forward、继续传旧 buffer，会让输入和原生句柄来自不同后端。
 
-## 3. DeepInfer / DeepSeek V4.1 Flash 的具体改点
+## 3. 对接 DeepInfer 的三个位置
 
-以下以 DeepInfer `68f0edb` 为例。目录是相对模型仓库根目录的路径。已有派生版本可按符号名定位。
+以下符号已按 DeepInfer `f894829` 核对。在 NPU 量化路径将下列调用切到 POD。Gate、GEMM 和 Attention 继续使用原仓 `deep_gemm`。
 
-| 文件和符号 | 建议修改 |
+| DeepInfer 位置 | 接入方式 |
 | --- | --- |
-| `deepinfer/model_executor/parallel_utils/userbuffer.py` 的 `_UserBufferManager.allocate_sym_buffer()` | 在 NPU MegaMoE 分支用 `deep_gemm_pod.SymmBuffer(**spec._asdict(), base=base)` 创建 buffer，并同步调整类型标注。保留现有的 process group、device fence 和容量计算。 |
-| `deepinfer/model_executor/models/v4_modules/mlp.py` 的 `_convert_mega_moe_weight()` | 在 NPU 量化权重分支用 `deep_gemm_pod.transform_weights_for_mega_moe((src_l1, src_l1.sf), (src_l2, src_l2.sf))`。现有 `post_load_weights()` 会分别转换路由专家和共享专家，两处都应使用这个分支。 |
-| 同一文件中给 `self.mega_moe_func` 赋值的位置 | NPU FP8 激活路径绑定到 `deep_gemm_pod.fp8_fp4_mega_moe`。原有 forward 继续调用 `self.mega_moe_func`，共享专家权重、EPLB 计数、activation clamp 和 decode 的 `low_latency=True` 均可沿用；每次 decode forward 还需显式传入 `combine_urma=True`。 |
-| 同一文件的激活准备和 Gate 调用 | 从 `self.sym_buffer` 取 POD 的输出视图给量化和 Gate。Gate 算子本身仍可用 `deep_gemm.bf16_mega_gate`。 |
+| `deepinfer/model_executor/parallel_utils/userbuffer.py` 的 `_UserBufferManager.allocate_sym_buffer()` | 保留模型已有的 EP group、容量计算和 buffer 缓存，在捕图前由所有 rank 按相同顺序用 `deep_gemm_pod.SymmBuffer` 创建根 buffer。各层和捕图桶通过 `base=base` 创建 view，复用根 buffer 的通道。 |
+| `deepinfer/model_executor/models/v4_modules/mlp.py` 的 `_convert_mega_moe_weight()` | 在 NPU 量化分支中，对 routed 和 shared 权重分别调用 `deep_gemm_pod.transform_weights_for_mega_moe((src_l1, src_l1.sf), (src_l2, src_l2.sf))`，沿用模型已有的权重缓存。 |
+| 同一文件的 `mega_moe_forward()` | 将 NPU FP8 激活路径的 `self.mega_moe_func` 绑定到 `deep_gemm_pod.fp8_fp4_mega_moe`。量化结果写入本次 view 的 `x/x_sf`，Gate 将物理专家 ID 和路由权重写入同一 view 的 `topk_idx/topk_weights`，再将这个 view 传给 forward。保留 shared 权重、EPLB 计数和模型的激活参数。 |
 
-如果一份模型代码同时用于 GPU 和 NPU，把 `import deep_gemm_pod` 放在已有的 `PLATFORM.is_npu` 条件内。如果原模型显式用 `set_num_sms()` 限制 MegaMoE 可用核数，进入和退出对应上下文时也要设置、恢复 POD 自己的值。两套库分别维护运行时状态。[DeepInfer buffer 管理](https://github.com/deepseek-ai/DeepInfer/blob/68f0edb/deepinfer/model_executor/parallel_utils/userbuffer.py) · [DeepInfer 权重准备与 forward](https://github.com/deepseek-ai/DeepInfer/blob/68f0edb/deepinfer/model_executor/models/v4_modules/mlp.py)
+## 4. EP64 初始化与 decode 示例
 
 <a id="urma-combine"></a>
 
-## 4. 所有 BS 的低延迟 decode 固定使用 URMA V0
-
-适用场景为 DeepSeek V4.1 Flash、8 机 × 8 rank 的 EP64 低延迟 decode。BS 按每个 rank 实际传入算子的 token 行数计算。所有受支持的行数均走 V0，例如 1、8、16、32、64、128、192、256、512、768 和 1024。填充后也按相同配置运行。低延迟接口要求每个 rank 最多 4096 行、同一 token 的 top-k 专家互异。
-
-**初始化和捕图。** 创建普通布局的根 buffer，将 `union_sync` 和 `union_port_ids` 都设为 `None`。下面的 `rank_hosts` 假设同一主机的 8 个 EP rank 连续编号；其他排列请按 EP rank 顺序填写真实主机 ID。所有 rank 按相同顺序，在捕图前为每个独立根 buffer 建链一次。供各层或捕获桶复用的 view 应通过 `base=base` 继承这个根 buffer 的布局和通道。
+下面以 8 机 × 8 卡、384 个路由专家、每卡额外部署 1 个冗余专家为例。传给 `num_experts` 的是**全 EP 组的物理路由专家槽位数**，此例为 `64 × 7 = 448`；若每卡只有 6 个原始专家，则传 384。共享专家由 `num_shared_experts` 单独指定。实际接入时使用模型的 EPLB 映射和 buffer 管理器提供的容量。
 
 ```python
-base = deep_gemm_pod.SymmBuffer(
-    group, 384, max_tokens_per_rank, 6, 5120, 2304,
-    num_shared_experts=1, union_sync=None, union_port_ids=None,
-)
-rank_hosts = [rank // 8 for rank in range(group.size())]
-base.prepare_combine_urma(rank_hosts)
-```
+import deep_gemm_pod as moe
 
-**每次前向。** 将量化结果和 Gate 输出写入本次使用的 buffer，示例直接使用 `base`。每个 rank 在 eager 和图捕获时均显式传入以下两个开关。移除模型侧按 BS 选择 buffer 或通信方式的分支，包括 V5 大桶、MTE 回退以及自动选路的 token 阈值。
-
-```python
-deep_gemm_pod.fp8_fp4_mega_moe(
-    y, routed_w1, routed_w2, base, shared_w1, shared_w2,
-    low_latency=True, combine_urma=True,
+# 初始化阶段。max_tokens_per_rank 应覆盖最大的捕图桶。
+base = moe.SymmBuffer(
+    group=ep_group, num_experts=448, num_max_tokens_per_rank=max_tokens_per_rank,
+    num_topk=6, hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
 )
 ```
 
-这里固定的是低延迟 decode 的 Combine 通信方式。Prefill 的非低延迟调用沿用其原有配置。[本分支 Python 接口](../deep_gemm/mega/inference.py)
+业务 fork 若曾按 BS 设置 `combine_urma`、`union_sync` 或 `union_port_ids`，请移除这些参数和手工调用 `prepare_combine_urma(rank_hosts)` 的初始化代码。根 buffer 会识别实际主机分布。这里的 EP64 部署要求每台主机承载相同数量的 EP rank。
+
+```python
+# decode forward。sym_buffer 是量化和 Gate 本次实际写入的 base 或 view。
+moe.fp8_fp4_mega_moe(
+    out, routed_w1, routed_w2, sym_buffer,
+    shared_l1_weights=shared_w1, shared_l2_weights=shared_w2,
+    cumulative_local_expert_recv_stats=expert_count,
+    activation="swiglu", activation_clamp=swiglu_clamp_value,
+    low_latency=True,
+)
+```
+
+| 调用方式 | Combine 行为 |
+| --- | --- |
+| `low_latency=True` | 在支持的 EP8/16/32/64 拓扑上固定使用 URMA V0。每个 rank 的算子输入最多 4096 行（含 padding），同一有效 token 的 top-k 专家互异。各 rank 可有不同的行数，须传相同的 LL 设置。 |
+| `low_latency=False` | 显式走非 LL，使用 MTE。要固定 prefill 的通信行为时可用此设置。 |
+| 省略 `low_latency` 或传 `None` | 由算子按注册容量、专家配置和可用通道选择模式；选中 LL 时走 V0，选中非 LL 时走 MTE。若业务要求大桶 decode 一律走 V0，应显式传 `True`。 |
+
+## 5. 32 核与 36 核设备
+
+MegaMoE 和 MegaMHC 均要求运行时可用 AI 核数 **≥32**，两个 kernel 都固定启动 **32 核**。36 核设备可以直接使用同一份 wheel，无需为这两个算子调用 `set_num_sms(32)`。若模型已有控核上下文，应确保在这两个算子执行期间可用核数至少为 32。[MegaMoE 接口](../deep_gemm/mega/inference.py) · [MegaMoE 启动实现](../csrc/jit_kernels/mega_moe.hpp) · [MegaMHC 启动实现](../csrc/jit_kernels/mega_mhc.hpp)

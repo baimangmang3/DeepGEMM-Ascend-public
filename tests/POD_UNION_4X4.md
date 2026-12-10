@@ -1,5 +1,7 @@
 # POD Union EP64 两阶段 MegaMoE
 
+Historical V2–V5 experiment. This branch runs LL with V0; its runner accepts no Union mode or port-order arguments.
+
 适用前提是 EP64 经过 8 个 Union 物理口，每口对应连续的 8 个进程组 rank。进程组 rank 0–31 为第一组，32–63 为第二组。端口映射请从 POD 部署拓扑取得。EP32 可用于两种同步模式的功能和耗时对照，按 0–15 与 16–31 分组，映射为每组两个物理口。HCCL host ID 用于建立 URMA 通道，两份映射按同一进程组 rank 顺序传入。
 
 | 阶段 | Dispatch | Combine |
