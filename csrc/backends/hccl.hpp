@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,6 +36,7 @@ public:
     std::unique_ptr<UrmaChannels> urma;
 
 private:
+    void* allocation_base = nullptr;  // Retained with the process-lifetime registration.
     std::string group_name;
     HcclComm comm = nullptr;
     HcclMemHandle memory_handle = nullptr;
@@ -111,7 +113,14 @@ private:
         rank_idx(rank_idx),
         num_ranks(num_ranks),
         num_bytes(num_bytes) {
-        DJ_ACL_CHECK(aclrtMalloc(&buffer, num_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        // Publish the aligned slice as byte zero on both transports. Padding is private to its owner.
+        constexpr size_t padding = kSymBufferAlignmentBytes - 1;
+        DJ_HOST_ASSERT(num_bytes <= std::numeric_limits<size_t>::max() - padding);
+        size_t capacity = num_bytes + padding;
+        DJ_ACL_CHECK(aclrtMalloc(&allocation_base, capacity, ACL_MEM_MALLOC_HUGE_FIRST));
+        void* slice = allocation_base;
+        buffer = std::align(kSymBufferAlignmentBytes, num_bytes, slice, capacity);
+        DJ_HOST_ASSERT(buffer != nullptr);
         DJ_ACL_CHECK(aclrtMemset(buffer, num_bytes, 0, num_bytes));
 
         CommMem memory{};
@@ -169,6 +178,8 @@ private:
                 DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
                 peer_ptrs[descriptors[idx].remoteRank] =
                     reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
+                DJ_HOST_ASSERT(peer_ptrs[descriptors[idx].remoteRank] % kSymBufferAlignmentBytes == 0,
+                               "Unaligned HCCL mapping for peer {}", descriptors[idx].remoteRank);
                 found = true;
                 break;
             }

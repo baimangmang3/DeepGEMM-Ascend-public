@@ -1881,6 +1881,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
+            static_assert(kWorkspace.routed.output.offset % kSymBufferAlignmentBytes == 0 and
+                          kWorkspace.combine_input.offset % kSymBufferAlignmentBytes == 0 and
+                          (kConfig.hidden * sizeof(bfloat16_t)) % kSymBufferAlignmentBytes == 0);
             if (jetty.has_peer(dst_rank_idx)) {
                 if constexpr (kTimer)
                     combine_has_urma = true;

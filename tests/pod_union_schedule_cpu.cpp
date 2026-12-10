@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cassert>
+#include <memory>
 #include <vector>
 
 namespace layout = deep_gemm::mega_moe::layout;
@@ -212,7 +213,38 @@ static void test_v5_lag() {
     }
 }
 
+// Each rank can get a different prefix from the allocator. The registered slice is
+// the origin for both URMA offsets and the mapped HCCL address delta.
+static void test_combine_peer_offsets() {
+    constexpr size_t alignment = deep_gemm::kSymBufferAlignmentBytes;
+    alignas(alignment) std::array<unsigned char, 17 * alignment> allocations{};
+    std::array<uintptr_t, 8> bases{};
+    for (size_t rank = 0; rank < bases.size(); ++rank) {
+        void* raw = allocations.data() + rank * (2 * alignment + 64);
+        size_t capacity = 2 * alignment - 1;
+        bases[rank] = reinterpret_cast<uintptr_t>(std::align(alignment, alignment, raw, capacity));
+        assert(bases[rank] != 0 && bases[rank] % alignment == 0);
+    }
+    for (auto local : bases) {
+        for (auto peer : bases) {
+            for (unsigned bank : {0u, 1u}) {
+                for (unsigned slot = 0; slot < kConfig.num_topk; ++slot) {
+                    for (unsigned token : {0u, 1u, kConfig.num_max_tokens_per_rank - 1}) {
+                        const auto row = kConfig.get_combine_m_idx(slot, token);
+                        const auto elem = bank * kWorkspace.combine_bank_elems + row * kConfig.hidden;
+                        const auto mapped = reinterpret_cast<uintptr_t>(kWorkspace.combine_input.get_ptr(local, elem))
+                                            + (peer - local);
+                        const auto remote = peer + kWorkspace.combine_input.offset + elem * sizeof(uint16_t);
+                        assert(mapped == remote && remote % alignment == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_combine_peer_offsets();
     test_v5_lag();
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
         test_source_groups<kWorkspace>(rank, false);
