@@ -77,7 +77,7 @@ Checks: >
 
 # Only report issues in this project's own headers/sources, not third-party
 # or system headers pulled in via the include paths in .clangd.
-HeaderFilterRegex: '.*/(csrc|deep_gemm)/.*'
+HeaderFilterRegex: '.*/(csrc|deep_gemm_pod)/.*'
 
 # Don't turn any tidy warnings into hard errors (keep them as warnings in clangd).
 WarningsAsErrors: ''

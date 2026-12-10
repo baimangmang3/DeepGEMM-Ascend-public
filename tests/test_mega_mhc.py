@@ -5,8 +5,8 @@ from functools import partial
 
 import torch
 
-from deep_gemm.testing import bench_msprof
-from deep_gemm.testing.par_compile import par_compile
+from deep_gemm_pod.testing import bench_msprof
+from deep_gemm_pod.testing.par_compile import par_compile
 from generators import ceil_to_ue8m0
 from utils import calc_diff, count_bytes
 
@@ -77,7 +77,7 @@ def make_outputs(inputs, sf_layout: str, output_mode: str = 'both'):
 
 
 def run_mega_mhc(inputs, outputs, **overrides):
-    import deep_gemm
+    import deep_gemm_pod as deep_gemm
 
     return deep_gemm.mega_mhc(**{**inputs, **outputs, **overrides})
 
@@ -219,7 +219,7 @@ def check_correctness(actual, reference, case):
 
 @torch.no_grad()
 def test_mega_mhc_api_contract(device: str = 'npu') -> None:
-    import deep_gemm
+    import deep_gemm_pod as deep_gemm
 
     def expect_error(inputs, outputs, message, **overrides):
         try:

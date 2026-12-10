@@ -3,9 +3,9 @@ from functools import partial
 import torch
 import torch_npu  # noqa: F401
 
-import deep_gemm
-from deep_gemm.testing.bench import bench_msprof
-from deep_gemm.testing.par_compile import par_compile
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.testing.bench import bench_msprof
+from deep_gemm_pod.testing.par_compile import par_compile
 from generators import enumerate_einsum, generate_einsum, quantize_with_major
 from utils import assert_stochastic_bf16_matches_fp32, assert_stochastic_fp8_matches_fp32, calc_diff, count_bytes
 

@@ -52,6 +52,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                               num_topk, hidden, intermediate_hidden, union_sync}};
 }
 
+// Give the POD binding its own C++ type identity in the shared pybind11 registry.
+inline namespace pod {
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
 struct SymmBuffer {
     torch::Tensor buffer;
@@ -104,6 +106,7 @@ private:
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
+} // namespace pod
 
 static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
                                   torch::IntArrayRef shape, torch::ScalarType dtype) {
@@ -234,7 +237,7 @@ static void fp8_fp4_mega_moe(
                     "MegaMoE timer requires an aligned contiguous int64 buffer of ",
                     AscendTimer::TOTAL_BUFFER_SIZE, " elements on ", y.device(),
                     " (rank=", rank_idx, ", protocol=", AscendTimer::TIMER_PROTOCOL_VERSION,
-                    "); allocate with deep_gemm.mega.timer.allocate_timer");
+                    "); allocate with deep_gemm_pod.mega.timer.allocate_timer");
     }
 
     if (rms_weight.has_value()) {

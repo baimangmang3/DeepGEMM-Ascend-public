@@ -3,14 +3,15 @@ __version__ = '0.1.6'
 import os
 import torch
 
-# Set default environment variables captured when the package was built.
+# DeepJIT reads DG_POD_* for this extension. Preserve caller-supplied DG_JIT_*
+# options without publishing this wheel's build defaults into upstream's namespace.
 try:
     from .envs import persistent_envs
-    for key, value in persistent_envs.items():
-        if key not in os.environ:
-            os.environ[key] = value
 except ImportError:
-    pass
+    persistent_envs = {}
+for key, value in {**persistent_envs, **os.environ}.items():
+    if key.startswith('DG_JIT_'):
+        os.environ.setdefault('DG_POD_' + key[3:], value)
 
 # Ascend toolkit path discovery
 ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
@@ -18,7 +19,7 @@ ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
 
 
 def get_library_root_path():
-    """Get the root path of the deep_gemm package (where include/ lives)."""
+    """Get the root path of the deep_gemm_pod package (where include/ lives)."""
     return os.path.dirname(os.path.realpath(__file__))
 
 
@@ -85,7 +86,7 @@ from ._C import (
     transform_k_grouped_sf_into_required_layout,
 )
 
-# Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
+# Public sparse APIs live in deep_gemm_pod: the non-paged functions are re-exported above.
 # Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
 # bindings are internal and bypass this state management.
 # The tensor owns mapping, KV split plan, physical blocks and compact KV; prepare scratch is temporary.
@@ -93,7 +94,7 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
                                          sparse_kv_block_indices, qk_dtype, sparse_block_kv):
     """Prepare FIRST/REUSE state for MQA pages stored as [page DATA | page SF].
 
-    Use the public deep_gemm entry points for both prepare and logits so that
+    Use the public deep_gemm_pod entry points for both prepare and logits so that
     configuration and FIRST/REUSE state are managed together.
 
     For each query, let B = sparse_block_kv, C = context_lens[q] >= 0 and

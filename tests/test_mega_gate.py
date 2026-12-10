@@ -3,9 +3,9 @@
 import torch
 import torch.nn.functional as F
 
-import deep_gemm
-from deep_gemm.testing import bench_msprof
-from deep_gemm.testing.disable_fallback import disable_cpu_fallback
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.testing import bench_msprof
+from deep_gemm_pod.testing.disable_fallback import disable_cpu_fallback
 from utils import count_bytes
 
 

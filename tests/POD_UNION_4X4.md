@@ -42,13 +42,13 @@ BS32、256 的 balanced 用例沿用 V4 混合块，保留原块大小和有效�
 在每个 rank 用同一份端口映射和模式构造 buffer，派生视图可从 base buffer 继承。端口 ID 允许任意编号，连续的每 8 个 rank 必须使用同一 ID，各区段的 ID 必须互异。提供端口映射时，`union_sync` 默认选择 `v3`。
 
 ```python
-sym = deep_gemm.SymmBuffer(
+sym = deep_gemm_pod.SymmBuffer(
     group, num_experts, capacity, num_topk, hidden, intermediate_hidden,
     num_shared_experts=num_shared_experts, union_port_ids=rank_union_ports,
     union_sync='v4',  # 保留原版 M-block，按相邻同组的块切换
 )
 sym.prepare_combine_urma(rank_hosts)
-deep_gemm.fp8_fp4_mega_moe(
+deep_gemm_pod.fp8_fp4_mega_moe(
     y, l1_weights, l2_weights, sym,
     shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
     low_latency=True, combine_urma=True, timer=timer,
@@ -77,7 +77,7 @@ python tests/run_dispatch_pair_ep64.py prepare "$RUN_V3" \
 
 - CPU 检查运行实际的专家游标、任务调度器和完成窗口计算。从仓库根目录执行。
   ```sh
-  c++ -std=c++20 -Itests/timer_cpu_stubs -Ideep_gemm/include \
+  c++ -std=c++20 -Itests/timer_cpu_stubs -Ideep_gemm_pod/include \
       tests/pod_union_schedule_cpu.cpp -o /tmp/pod_union_schedule_cpu
   /tmp/pod_union_schedule_cpu
   ```

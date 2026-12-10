@@ -14,7 +14,7 @@ find_package(Torch REQUIRED)
 
 # NOTES: CLion can not index linked directories
 include_directories(
-    csrc deep_gemm/include
+    csrc deep_gemm_pod/include
     third-party/clangd-ascend/include
     third-party/deep-jit/include
     third-party/magic_enum/include

@@ -22,11 +22,11 @@ class RegionXPackage(unittest.TestCase):
     def test_sealed_prepare_does_not_launch_workers_and_rejects_changes(self):
         with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
-            wheel = root / "deep_gemm-0.1.6-cp312-cp312-linux_aarch64.whl"
+            wheel = root / "deep_gemm_pod-0.1.6-cp312-cp312-linux_aarch64.whl"
             with ZipFile(wheel, "w") as archive:
                 for member in runner.SOURCE_PATHS:
-                    archive.write(ROOT / "deep_gemm" / member, f"deep_gemm/{member}")
-                archive.writestr("deep_gemm/_C.synthetic.so", "fixture for provenance, not a runtime")
+                    archive.write(ROOT / "deep_gemm_pod" / member, f"deep_gemm_pod/{member}")
+                archive.writestr("deep_gemm_pod/_C.synthetic.so", "fixture for provenance, not a runtime")
             commit = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
             (root / "commit.txt").write_text(commit, encoding="utf-8")
             digest = hashlib.sha256(wheel.read_bytes()).hexdigest()

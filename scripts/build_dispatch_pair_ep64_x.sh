@@ -50,7 +50,7 @@ unset PYTHONHOME PYTHONPATH DG_JIT_CACHE_DIR DJ_JIT_CACHE_DIR
 DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$py" -m pip wheel -v --no-build-isolation --no-deps . -w "$art" \
     > "$art/build.log" 2>&1
 cd -- "$art"
-wheels=(deep_gemm-*.whl)
+wheels=(deep_gemm_pod-*.whl)
 [[ ${#wheels[@]} == 1 && -f ${wheels[0]} ]]
 printf '%s\n' "${wheels[0]}" > wheel-name.txt
 sha256sum -- "${wheels[0]}" > wheel.sha256

@@ -8,9 +8,9 @@ from statistics import median
 import time
 import torch
 
-import deep_gemm
-from deep_gemm.testing.bench import bench_msprof, close_persistent_profiler, flush_l2_cache
-from deep_gemm.testing.par_compile import par_compile, dry_run
+import deep_gemm_pod as deep_gemm
+from deep_gemm_pod.testing.bench import bench_msprof, close_persistent_profiler, flush_l2_cache
+from deep_gemm_pod.testing.par_compile import par_compile, dry_run
 from utils import calc_diff, count_bytes, empty_kv_cache
 
 
