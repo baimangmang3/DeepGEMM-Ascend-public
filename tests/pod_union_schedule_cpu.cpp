@@ -8,6 +8,11 @@ namespace layout = deep_gemm::mega_moe::layout;
 namespace sched = deep_gemm::mega_moe::sched;
 using deep_gemm::kNumAICores;
 
+static_assert(layout::combine_mxfp8_row_bytes(5120) == 5280);
+static_assert(layout::mx_urma_bytes(5280, false) == 5280);
+static_assert(layout::mx_urma_bytes(5280, true) == 4096);
+static_assert(layout::combine_mxfp8_row_bytes(5120) - layout::mx_urma_bytes(5280, true) == 1024 + 160);
+
 constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3};
 constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};
 constexpr layout::Workspace kWorkspace{kConfig};

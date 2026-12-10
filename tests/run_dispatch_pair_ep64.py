@@ -20,7 +20,8 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 8
+WARMUP, SAMPLES = 10, 20
+POD_TIMER_PROTOCOLS = (4, 7, 8, 9, 10, 11)
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -261,8 +262,8 @@ def rank_worker(local_rank, run, package, out):
 
     cfg = read(run / "manifest.json")
     need(Path(ds.__file__).resolve().parent == package / "deep_gemm" and
-         Path(ds._C.__file__).resolve() == package / cfg["native"] and TIMER_PROTOCOL_VERSION == TIMER,
-         "Worker did not load the pinned v8 candidate package")
+         Path(ds._C.__file__).resolve() == package / cfg["native"] and TIMER_PROTOCOL_VERSION in POD_TIMER_PROTOCOLS,
+         "Worker did not load the pinned v4 candidate package")
     torch.set_num_threads(1)
     rank, world, group = init_dist(local_rank, LOCAL)
     need(world == NODES * LOCAL, f"Expected EP64, got EP{world}")
@@ -351,7 +352,8 @@ def rank_worker(local_rank, run, package, out):
                     dist.barrier()
                     ctx.step()
                 samples = durations(profile)
-                timer.zero_()
+                if TIMER_PROTOCOL_VERSION < 10:
+                    timer.zero_()
                 torch.npu.synchronize()
                 dist.barrier()
                 for _ in range(TRACE_LEAD_IN):
@@ -407,18 +409,21 @@ def audit(run):
             metadata = trace["metadata"]
             protocol = metadata["timer_protocol"]
             expected_visible = metadata.get("visible_event_count", perf["trace_events"])
-            need(protocol in (4, TIMER) and len(events) == expected_visible and
+            need(protocol in POD_TIMER_PROTOCOLS and len(events) == expected_visible and
                  all(e["pid"] == rank for e in events), f"Invalid trace: {case} rank {rank}")
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:
                 csv_events = list(csv.DictReader(stream))
             need(len(csv_events) == perf["trace_events"] >= 96, f"Invalid cycle CSV: {case} rank {rank}")
-            if protocol == 4:
+            if protocol in (4, 7):
                 pairs = sum(e["family"] == "AIV_DISPATCH_ISSUE" and e["dispatch_rows"] == "2" for e in csv_events)
                 visible_pairs = sum(e["name"].startswith("AIV_DISPATCH_ISSUE_") and
                                     e.get("args", {}).get("dispatch_rows") == 2 for e in events)
             else:
                 pairs = sum(int(e["dispatch_pairs"]) for e in csv_events if e["family"] == "AIV_DISPATCH_BLOCK")
-                visible_pairs = sum(e["args"]["dispatch_pairs"] for e in events if e["name"].startswith("AIV_DISPATCH_BLOCK_"))
+                if metadata.get("stage_layout") == "one_bar_with_issue_points":
+                    visible_pairs = sum(e["args"]["dispatch_pairs"] for e in events if e["name"] == "Dispatch")
+                else:
+                    visible_pairs = sum(e["args"]["dispatch_pairs"] for e in events if e["name"].startswith("AIV_DISPATCH_BLOCK_"))
             need(pairs == visible_pairs, f"Dispatch tag mismatch: {case} rank {rank}")
             pair_count += pairs
         columns = list(zip(*rows))
