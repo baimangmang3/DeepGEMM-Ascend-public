@@ -24,6 +24,8 @@ class SymmBuffer:
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
+    EP64 callers can opt in to dispatch_urma_write with low latency.
+    The default uses MTE Dispatch. A view inherits the Dispatch mode of its base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -37,7 +39,8 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 dispatch_urma_write: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -61,6 +64,9 @@ class SymmBuffer:
                 raise ValueError('POD Union sync mode must match the base buffer')
             port_ids = base._union_port_ids
             sync_mode = base._union_sync_mode
+            if dispatch_urma_write is not None and dispatch_urma_write != base.dispatch_urma_write:
+                raise ValueError('Dispatch URMA WRITE mode must match the base buffer')
+            dispatch_urma_write = base.dispatch_urma_write
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
         if port_ids is None and sync_mode:
@@ -73,14 +79,22 @@ class SymmBuffer:
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
+        self._dispatch_urma_write = bool(dispatch_urma_write)
+        if self.dispatch_urma_write:
+            if group.size() != 64:
+                raise ValueError('Dispatch URMA WRITE requires EP64')
+            if port_ids is not None:
+                raise ValueError('Dispatch URMA WRITE cannot use POD Union')
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode,
+            self.dispatch_urma_write)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx),
+                                        num_bytes, self.dispatch_urma_write)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -109,6 +123,10 @@ class SymmBuffer:
         self.l1_acts = self.l1_acts_sf = None
         self.l2_acts = self.l2_acts_sf = None
         self._expert_recv_count = None
+
+    @property
+    def dispatch_urma_write(self) -> bool:
+        return self._dispatch_urma_write
 
     @property
     def expert_recv_count(self) -> torch.Tensor:
@@ -219,7 +237,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None, dispatch_phase_trace: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -229,10 +247,21 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
+    Dispatch URMA WRITE also requires explicit low_latency=True. It supports the
+    standard Combine URMA mode when POD Union is disabled.
+    Its optional dispatch_phase_trace uses the shape returned by
+    _C.get_dispatch_phase_trace_shape(record_capacity) and the torch.int64 dtype.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if sym_buffer.dispatch_urma_write:
+        if low_latency is not True:
+            raise ValueError('Dispatch URMA WRITE requires low_latency=True')
+        if timer is not None:
+            raise ValueError('Dispatch URMA WRITE uses dispatch_phase_trace in place of timer')
+    elif dispatch_phase_trace is not None:
+        raise ValueError('dispatch_phase_trace requires Dispatch URMA WRITE')
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -246,5 +275,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode,
+        before_launch, dispatch_phase_trace
     )
