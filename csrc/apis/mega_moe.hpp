@@ -38,8 +38,9 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                    "Invalid POD Union sync mode {}", pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
                    "POD Union phases require EP32 or EP64");
-    DJ_HOST_ASSERT(not block0_mte_inbox or (num_ranks == 8 and union_sync == layout::PodUnionSync::kOff),
-                   "The block-0 MTE inbox requires EP8 without POD Union");
+    DJ_HOST_ASSERT(not block0_mte_inbox or (layout::supports_block0_mte_inbox(num_ranks) and
+                                          union_sync == layout::PodUnionSync::kOff),
+                   "The block-0 MTE inbox requires EP8 or EP64 without POD Union");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
@@ -214,8 +215,8 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(pod_union_sync == 0 or low_latency.value_or(false),
                    "POD Union 4x4 requires explicit low_latency=True (rank={})", rank_idx);
     const bool block0_mte_inbox = handle.has_block0_mte_inbox();
-    DJ_HOST_ASSERT(not block0_mte_inbox or (low_latency.value_or(false) and not combine_urma and pod_union_sync == 0),
-                   "The block-0 MTE inbox requires explicit low_latency=True, MTE Combine and no POD Union (rank={})", rank_idx);
+    DJ_HOST_ASSERT(not block0_mte_inbox or (low_latency.value_or(false) and pod_union_sync == 0),
+                   "The block-0 MTE inbox requires explicit low_latency=True and no POD Union (rank={})", rank_idx);
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                                                hidden, intermediate_hidden, num_shared_experts,

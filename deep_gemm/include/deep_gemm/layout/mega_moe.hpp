@@ -19,6 +19,10 @@ constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
     return num_ranks == 8 or num_ranks == 16 or num_ranks == 32 or num_ranks == 64;
 }
 
+constexpr __aicore__ bool supports_block0_mte_inbox(uint32_t num_ranks) {
+    return num_ranks == 8 or num_ranks == 64;
+}
+
 using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes

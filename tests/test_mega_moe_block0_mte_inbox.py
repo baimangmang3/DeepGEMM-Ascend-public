@@ -1,13 +1,19 @@
-"""Compare the opt-in MegaMoE block-0 MTE inbox with MTE pull on one EP8 node."""
+"""Compare MegaMoE block-0 MTE inbox with MTE pull on EP8 or 8x8 EP64."""
 
 import argparse
 import os
 
 
-EP = 8
-HIDDEN, INTERMEDIATE, EXPERTS, TOPK, SHARED = 5120, 2304, 48, 6, 1
-LOCAL_EXPERTS = EXPERTS // EP
+LOCAL_RANKS = 8
+HIDDEN, INTERMEDIATE, TOPK, SHARED = 5120, 2304, 6, 1
+LOCAL_EXPERTS = 6
 MAX_BLOCK0_ROWS = 256
+
+
+def experts_for_world(world):
+    if world not in (8, 64):
+        raise ValueError('use EP8 on one node or EP64 on eight nodes with eight devices each')
+    return world * LOCAL_EXPERTS
 
 
 def check_expert0_rows(counts):
@@ -29,6 +35,7 @@ def verify_case(case, inbox, tokens, seed_offset, mask_expert0):
 
     baseline = case.buffer
     group = baseline.group
+    world = group.size()
     case.create_inputs(tokens, seed_offset=seed_offset)
     if mask_expert0:
         case.topk_idx.masked_fill_(case.topk_idx.remainder(LOCAL_EXPERTS) == 0, -1)
@@ -36,11 +43,11 @@ def verify_case(case, inbox, tokens, seed_offset, mask_expert0):
     copy_inputs(case, inbox, tokens)
 
     routes = case.topk_idx.cpu().flatten()
-    totals = torch.bincount(routes[routes >= 0], minlength=EXPERTS).to(device=case.y.device, dtype=torch.int32)
+    totals = torch.bincount(routes[routes >= 0], minlength=baseline.num_experts).to(device=case.y.device, dtype=torch.int32)
     dist.all_reduce(totals, group=group)
-    totals = totals.reshape(EP, LOCAL_EXPERTS)
+    totals = totals.reshape(world, LOCAL_EXPERTS)
     expert0_rows = check_expert0_rows(totals[:, 0].cpu().tolist())
-    assert expert0_rows == [0 if mask_expert0 else tokens] * EP, expert0_rows
+    assert expert0_rows == [0 if mask_expert0 else tokens] * world, expert0_rows
     expected = totals[group.rank()]
 
     outputs = []
@@ -49,7 +56,7 @@ def verify_case(case, inbox, tokens, seed_offset, mask_expert0):
             case.buffer = buffer
             out = torch.full_like(case.y, float('nan'))
             received = torch.zeros_like(expected)
-            case.run_fused(received, out=out, low_latency=True, combine_urma=False)
+            case.run_fused(received, out=out, low_latency=True)
             torch.npu.synchronize()
             assert torch.isfinite(out).all().item(), f'nonfinite BF16 output on rank {group.rank()}'
             assert torch.equal(received, expected), f'expert counts differ on rank {group.rank()}'
@@ -65,59 +72,71 @@ def worker(local_rank, args):
     import torch.distributed as dist
 
     import deep_gemm
+    from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
     from deep_gemm.testing.envs import init_dist
-    from test_mega_moe import MegaMoECase, benchmark
+    from test_mega_moe import MegaMoECase
 
-    rank, world, group = init_dist(local_rank, EP)
+    rank, world, group = init_dist(local_rank, LOCAL_RANKS)
+    owners = []
     try:
-        assert world == EP
-        for tokens in args.num_tokens:
-            case = MegaMoECase(group, HIDDEN, INTERMEDIATE, EXPERTS, TOPK, tokens, SHARED,
-                               activation_clamp=10, with_baseline=False, routing='balanced')
+        experts = experts_for_world(world)
+        rank_hosts = [r // LOCAL_RANKS for r in range(world)]
+        cases = [
+            (tokens, select_pod_union_flash_policy(
+                tokens, ep=world, local_ranks=LOCAL_RANKS, hidden=HIDDEN,
+                intermediate_hidden=INTERMEDIATE, experts=experts, topk=TOPK,
+                shared=SHARED, low_latency=True,
+            )) for tokens in args.num_tokens
+        ]
+        if any(policy.union_sync is not None for _, policy in cases):
+            raise ValueError('the selected Combine policy uses POD Union, which is incompatible with block-0 MTE inbox')
+        for inbox_enabled in (False, True):
+            owners.append(deep_gemm.SymmBuffer(
+                group, experts, max(args.num_tokens), TOPK, HIDDEN, INTERMEDIATE,
+                num_shared_experts=SHARED, block0_mte_inbox=inbox_enabled,
+            ))
+        if any(policy.combine_urma for _, policy in cases):
+            for buffer in owners:
+                buffer.prepare_combine_urma(rank_hosts)
+
+        for tokens, policy in cases:
+            case = MegaMoECase(group, HIDDEN, INTERMEDIATE, experts, TOPK, tokens, SHARED,
+                               activation_clamp=10, with_baseline=False, routing='balanced', base=owners[0])
             inbox = None
-            baseline = case.buffer
             try:
-                inbox = deep_gemm.SymmBuffer(group, EXPERTS, tokens, TOPK, HIDDEN, INTERMEDIATE,
-                                             num_shared_experts=SHARED, block0_mte_inbox=True)
+                inbox = deep_gemm.SymmBuffer(group, experts, tokens, TOPK, HIDDEN, INTERMEDIATE,
+                                             num_shared_experts=SHARED, base=owners[1])
+                case.combine_urma = policy.combine_urma
                 verify_case(case, inbox, tokens, seed_offset=0, mask_expert0=False)
                 if tokens == 32:
                     verify_case(case, inbox, tokens, seed_offset=0, mask_expert0=True)
                 verify_case(case, inbox, tokens, seed_offset=1, mask_expert0=False)
                 if rank == 0:
-                    print(f'BS{tokens} passed BF16 and expert count checks on all ranks', flush=True)
-
-                if args.bench:
-                    case.create_inputs(tokens)
-                    copy_inputs(case, inbox, tokens)
-                    for name, buffer in (('MTE pull', baseline), ('block-0 MTE inbox', inbox)):
-                        case.buffer = buffer
-                        result = benchmark(case, skip_baseline_timing=True, low_latency=True)
-                        if rank == 0:
-                            print(f'BS{tokens} {name} | {result}', flush=True)
+                    print(f'EP{world} BS{tokens} Combine={policy.backend} passed BF16 and expert count checks', flush=True)
             finally:
-                case.buffer = baseline
                 if inbox is not None:
                     inbox.destroy()
                 case.destroy()
                 torch.npu.empty_cache()
             dist.barrier(group)
     finally:
+        for buffer in reversed(owners):
+            buffer.destroy()
         dist.destroy_process_group()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--num-tokens', type=int, nargs='+', default=[32, 64, 128, 256])
-    parser.add_argument('--bench', action='store_true', help='Also run the existing untraced fused benchmark')
     args = parser.parse_args()
     if any(not 1 <= tokens <= MAX_BLOCK0_ROWS for tokens in args.num_tokens):
-        parser.error('--num-tokens must be in 1..256 for this balanced EP8 fixture')
-    if os.environ.get('WORLD_SIZE', '1') != '1':
-        parser.error('run this test on a single node with eight devices')
+        parser.error('--num-tokens must be in 1..256 for this balanced fixture')
+    if os.environ.get('WORLD_SIZE', '1') not in ('1', '8'):
+        parser.error('WORLD_SIZE is the number of nodes, use 1 or 8 with eight devices on each node')
 
     import torch.multiprocessing
 
-    torch.multiprocessing.spawn(worker, args=(args,), nprocs=EP)
+    torch.multiprocessing.spawn(worker, args=(args,), nprocs=LOCAL_RANKS)
 
 
 if __name__ == '__main__':

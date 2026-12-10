@@ -1482,7 +1482,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t kNoInboxToken = ~uint32_t{0};
     const uint32_t inbox_token_end = min(num_tokens, kConfig.inbox_tokens_per_rank);
     uint32_t inbox_token = core_idx;
-    uint32_t pending_inbox_peers = 0, open_inbox_peers = 0;
+    uint64_t pending_inbox_peers = 0, open_inbox_peers = 0;
     if constexpr (kConfig.block0_mte_inbox) {
         if (core_idx == 0)
             asc_store_dev(kWorkspace.dispatch_inbox_open.get_ptr(buffer), current_epoch);
@@ -1505,17 +1505,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         buffer, uint64_t{inbox_token} * kConfig.num_topk + slot);
                     const uint32_t expert = asc_load_dev(route);
                     if (expert < kConfig.num_experts and expert % kLocalExperts == 0)
-                        pending_inbox_peers |= 1u << (expert / kLocalExperts);
+                        pending_inbox_peers |= uint64_t{1} << (expert / kLocalExperts);
                 }
-                pending_inbox_peers &= ~(1u << rank_idx);
+                pending_inbox_peers &= ~(uint64_t{1} << rank_idx);
             }
             const uint64_t row = kConfig.get_inbox_row(rank_idx, inbox_token);
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
-            uint32_t sent_peers = 0;
-            for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
-                const uint32_t peer_bit = 1u << peer;
-                if ((pending_inbox_peers & peer_bit) == 0)
-                    continue;
+            uint64_t sent_peers = 0;
+            for (uint64_t peers = pending_inbox_peers; peers != 0; peers &= peers - 1) {
+                const uint32_t peer = static_cast<uint32_t>(asc_ffz(~peers));
+                const uint64_t peer_bit = uint64_t{1} << peer;
                 const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
                 if ((open_inbox_peers & peer_bit) == 0) {
                     if (asc_load_dev(kWorkspace.dispatch_inbox_open.get_ptr(peer_base)) != current_epoch)
@@ -1545,9 +1544,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 asc_sync_data_barrier(DSB_DDR);
                 const auto ready = kWorkspace.dispatch_inbox_ready.get_ptr(buffer,
                     uint64_t{rank_idx} * layout::kNumFastSrcSlotsPerExpert + inbox_token);
-                for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
-                    if ((sent_peers & (1u << peer)) != 0)
-                        asc_store_dev(layout::SymBuffer::map(ready, peer, ub_offsets.ptr()), current_epoch);
+                for (uint64_t peers = sent_peers; peers != 0; peers &= peers - 1) {
+                    const uint32_t peer = static_cast<uint32_t>(asc_ffz(~peers));
+                    asc_store_dev(layout::SymBuffer::map(ready, peer, ub_offsets.ptr()), current_epoch);
                 }
                 pending_inbox_peers &= ~sent_peers;
             }
@@ -2247,28 +2246,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-    __gm__ uint64_t* peer_inbox_drained = nullptr;
+    constexpr uint32_t kInboxPeersPerLane = kConfig.block0_mte_inbox ? ceil_div(kConfig.num_ranks, kNumAICores) : 1u;
+    __gm__ uint64_t* peer_inbox_drained[kInboxPeersPerLane]{};
     if constexpr (kConfig.block0_mte_inbox) {
         // The sentinel Combine path can return after its own data is ready.
         // Retire speculative stores separately before a peer can reuse its inbox.
         asc_sync_data_barrier(DSB_DDR);
         asc_store_dev(kWorkspace.dispatch_inbox_lane_drained.get_ptr(buffer, core_idx), current_epoch);
-        if (core_idx == 0) {
-            for (uint32_t lane = 1; lane < kNumAICores; ++lane) {
-                const auto lane_drained = kWorkspace.dispatch_inbox_lane_drained.get_ptr(buffer, lane);
-                comm::wait_until([&]() __aicore__ {
-                    if (asc_load_dev(lane_drained) == current_epoch)
-                        return true;
-                    comm::backoff();
-                    return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        // Final reduction reuses the UB, including ub_offsets.
+        for (uint32_t slot = 0; slot < kInboxPeersPerLane; ++slot) {
+            const uint32_t peer = core_idx + slot * kNumAICores;
+            if (peer < kConfig.num_ranks and peer != rank_idx) {
+                const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
+                peer_inbox_drained[slot] = kWorkspace.dispatch_inbox_drained.get_ptr(peer_base);
             }
-            asc_store_dev(kWorkspace.dispatch_inbox_drained.get_ptr(buffer), current_epoch);
-        }
-        if (core_idx < kConfig.num_ranks and core_idx != rank_idx) {
-            // Final reduction reuses the UB, including ub_offsets.
-            const auto peer_base = layout::SymBuffer::map(buffer, core_idx, ub_offsets.ptr());
-            peer_inbox_drained = kWorkspace.dispatch_inbox_drained.get_ptr(peer_base);
         }
     }
 #if DEEP_GEMM_COMBINE_URMA
@@ -2329,18 +2320,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         asc_sync_data_barrier(DSB_DDR);
 #endif
     if constexpr (kConfig.block0_mte_inbox) {
-        if (peer_inbox_drained != nullptr) {
-            timer.start(AIV_FINAL_CROSS_RANK_WAIT);
+        timer.start(AIV_FINAL_CROSS_RANK_WAIT);
+        // Publish our rank's completion before waiting for any peer. Combine
+        // has already submitted its final writes and finished consuming inputs.
+        if (core_idx == 0) {
+            for (uint32_t lane = 1; lane < kNumAICores; ++lane) {
+                const auto lane_drained = kWorkspace.dispatch_inbox_lane_drained.get_ptr(buffer, lane);
+                comm::wait_until([&]() __aicore__ {
+                    if (asc_load_dev(lane_drained) == current_epoch)
+                        return true;
+                    comm::backoff();
+                    return false;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+            }
+            asc_store_dev(kWorkspace.dispatch_inbox_drained.get_ptr(buffer), current_epoch);
+        }
+        for (uint32_t slot = 0; slot < kInboxPeersPerLane; ++slot) {
+            const auto drained = peer_inbox_drained[slot];
+            if (drained == nullptr)
+                continue;
             comm::wait_until([&]() __aicore__ {
-                if (asc_load_dev(peer_inbox_drained) >= current_epoch)
+                if (asc_load_dev(drained) >= current_epoch)
                     return true;
                 comm::backoff();
                 return false;
             }, [&]() __aicore__ {
-                comm::print_peer_timeout(rank_idx, 2 * core_idx + 1, core_idx, asc_load_dev(peer_inbox_drained), true);
+                const uint32_t peer = core_idx + slot * kNumAICores;
+                comm::print_peer_timeout(rank_idx, 2 * core_idx + 1, peer, asc_load_dev(drained), true);
             });
-            timer.end(AIV_FINAL_CROSS_RANK_WAIT);
         }
+        timer.end(AIV_FINAL_CROSS_RANK_WAIT);
     }
 }
 
@@ -2365,8 +2374,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
-    static_assert(not kBlock0MteInbox or (kNumRanks == 8 and kLowLatency and kUseSentinelCombine and
-                  kPodUnionSync == 0 and not DEEP_GEMM_COMBINE_URMA));
+    static_assert(not kBlock0MteInbox or (layout::supports_block0_mte_inbox(kNumRanks) and
+                  kLowLatency and kUseSentinelCombine and kPodUnionSync == 0));
     static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_fixed_m) or (kLowLatency and layout::supports_pod_union(kNumRanks)));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);

@@ -69,11 +69,15 @@ deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 
 在低时延分发中，`block0_mte_inbox=True` 让源卡用片上搬运引擎 MTE 提前把专家 0 所需的激活和缩放系数写到目标卡的暂存区。目标卡处理第一个专家输入块时检查当前轮次的就绪标记。命中就读本地暂存区，未命中就继续用 MTE 从源卡读取。
 
-创建 `deep_gemm.SymmBuffer` 时，所有 rank 必须一起开启该选项。调用方必须保证**每张目标卡的专家 0 每轮最多接收 256 条有效路由**，允许为 0。专家 0 为空时无需预写它的输入。该选项默认关闭，只用于 8 卡专家并行（EP8），融合算子调用须显式设置 `low_latency=True` 和 `combine_urma=False`，且不配置 POD Union。
+创建 `deep_gemm.SymmBuffer` 时，所有 rank 必须一起开启该选项。调用方必须保证**每张目标卡的专家 0 每轮最多接收 256 条有效路由**，允许为 0。专家 0 为空时无需预写它的输入。该选项默认关闭，支持 EP8 和 EP64，融合算子调用须显式设置 `low_latency=True`。
+
+首块预写适用于不使用 POD Union 分组通信的 MTE 与 V0 URMA Combine。Combine 负责把专家结果回传并汇总。回归脚本按上游自动策略为两条路径选择同一 Combine 后端，使用 URMA 时在两块缓冲区上分别集体建链。
 
 发送核在每批预写前检查对应的本地路由元数据。观察到元数据完整后，该核停止发起新的预写，已经下发的写入继续完成。退出前等待对端完成本轮预写，再允许下一轮复用暂存区。使用 `base` 创建缓冲区视图时，视图继承基缓冲区的预留设置。
 
-单机 8 卡可执行以下回归。它用相同的种子、激活、路由和权重比较默认路径与预写路径，逐卡核对 BF16 输出和专家接收计数。BS32 额外覆盖专家 0 为空的情况。加 `--bench` 可运行无打点整算子计时。
+单机 8 卡（EP8）和八机各 8 卡（EP64）可执行以下回归。它用相同的种子、激活、路由和权重比较默认路径与预写路径，逐卡核对 BF16 输出和专家接收计数。BS32 额外覆盖专家 0 为空的情况。
+
+EP64 在每台机器设置 `WORLD_SIZE=8`、各自的节点编号 `RANK=0..7`，以及相同的 `MASTER_ADDR` 和 `MASTER_PORT`，然后分别运行命令。EP8 使用 `WORLD_SIZE=1`、`RANK=0`。
 
 ```bash
 python tests/test_mega_moe_block0_mte_inbox.py --num-tokens 32 64 128 256
@@ -201,11 +205,12 @@ EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择
 
 | 每卡 BS | Combine |
 | --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
+| 32、64、128、256 | V0 URMA |
 | 512、1024 | V5 Lag |
 
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+对表中的 V0 档位，`DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS` 默认是 `32`。设为 `256` 时，BS32、64、128 选 MTE，BS256 仍选 V0 URMA。其他档位和模型形状沿用 MTE。`--combine-policy mte` 可固定使用 MTE 对照。
+
+该策略按每张源卡的输入 token 数选择 Combine。首块 MTE 预写的 256 行上限按每张目标卡的专家 0 单独统计。
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。

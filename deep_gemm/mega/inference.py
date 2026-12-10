@@ -24,7 +24,7 @@ class SymmBuffer:
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
-    Set block0_mte_inbox=True collectively on EP8 to prewrite expert 0 input rows
+    Set block0_mte_inbox=True collectively on EP8 or EP64 to prewrite expert 0 input rows
     for the first routed block. Each destination's expert 0 must receive at most
     256 rows. Views inherit the inbox reservation from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
@@ -237,7 +237,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
-    A block0_mte_inbox buffer requires explicit low_latency=True and MTE Combine.
+    A block0_mte_inbox buffer requires explicit low_latency=True and no POD Union.
+    Both MTE and URMA Combine follow their existing selection and setup rules.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
