@@ -49,7 +49,7 @@ public:
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
                              uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0, bool urma = false) {
         const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
-        if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2 or rows == 0)
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT or (lane_ % 3 != 2 and !(lane_ % 3 == 1 and (type == AIV_SWIGLU_TILE or type == AIV_SHARED_SWIGLU_TILE))) or rows == 0)
             return;
         const uint32_t index = counts_[type]++;
         if (index >= MAX_DYNAMIC_ITER)
@@ -63,7 +63,9 @@ public:
                                 type == AIV_SHARED_SWIGLU_TILE ? 2 : 3;
         const int64_t tag = block | (int64_t{n} << 24) | (int64_t{rows} << 40) |
                             (int64_t{pass} << 50) | (int64_t{pairs} << 52) | (int64_t{urma} << 56);
-        asc_store_dev(data_ + WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + family * MAX_DYNAMIC_ITER + index, tag);
+        const uint32_t tag_base = lane_ % 3 == 1 ? AIV0_WORK_TAG_BASE + ((lane_ / 3) * 2 + family - 1) * MAX_DYNAMIC_ITER
+                                                : WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + family * MAX_DYNAMIC_ITER;
+        asc_store_dev(data_ + tag_base + index, tag);
     }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)

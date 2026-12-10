@@ -176,6 +176,27 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 串接 mHC 和 MegaMoE
+
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
+
+```python
+dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
+buf = deep_gemm.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
+                           num_shared_experts=1, input_dtype=dtype)
+w1, w2 = buf.transform_weights(raw_w1, raw_w2)
+shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
+
+quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
+deep_gemm.mega_mhc(**mhc_args, **quant)
+buf.topk_idx[:tokens].copy_(expert_ids)
+buf.topk_weights[:tokens].copy_(routing_weights)
+deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
+                           x_A4=quant["y_fp4"])
+```
+
+`y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
