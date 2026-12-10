@@ -161,7 +161,7 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
-已接入原仓 DeepGEMM 的推理模型，可以从 `develop/deepGemmPod` 安装 `deep_gemm_pod`，单独替换 MegaMoE。安装步骤、模型调用点和 EP64 decode 的 URMA V0/V5 开启条件见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+本分支使用 PR #36 的 A4W4 接口。EP64 低延迟 decode 的模型适配固定使用 URMA V0，包括每卡 512 和 1024 token。安装、建链和 DeepInfer 调用点见[模型适配指南](docs/megamoe-pod-inference.md)。
 
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
@@ -176,23 +176,28 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
-#### 串接 mHC 和 MegaMoE
+#### EP64 decode 串接 mHC 和 MegaMoE，固定使用 URMA V0
 
-共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。下面假设每台主机的 8 个 EP rank 连续编号。
 
 ```python
 dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
+deep_gemm.set_num_sms(32)
 buf = deep_gemm.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
-                           num_shared_experts=1, input_dtype=dtype)
+                           num_shared_experts=1, input_dtype=dtype,
+                           union_sync=None, union_port_ids=None)
+rank_hosts = [ep_rank // 8 for ep_rank in range(group.size())]
+buf.prepare_combine_urma(rank_hosts)  # 所有 EP rank 在捕图前对这个 base 建链一次
 w1, w2 = buf.transform_weights(raw_w1, raw_w2)
 shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
 
+# 每个 decode 步复用上述 buffer 和通道。
 quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
 deep_gemm.mega_mhc(**mhc_args, **quant)
 buf.topk_idx[:tokens].copy_(expert_ids)
 buf.topk_weights[:tokens].copy_(routing_weights)
 deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
-                           x_A4=quant["y_fp4"])
+                           x_A4=quant["y_fp4"], low_latency=True, combine_urma=True)
 ```
 
 `y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
@@ -206,12 +211,11 @@ deep_gemm.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
+下表描述一键测试脚本和 `tests/test_mega_moe.py` 的默认 `auto` 行为（V0 起始阈值为 32）。上面的模型示例显式指定 V0，因此各个 decode 桶使用相同后端。
 
 | 每卡 BS | Combine |
 | --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
+| 32、64、128、256 | V0 URMA |
 | 512、1024 | V5 Lag |
 
 其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
