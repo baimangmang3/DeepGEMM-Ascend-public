@@ -184,8 +184,10 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
+    shared_routed_post_scale = None
+
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
-                  combine_urma=None, before_launch=None):
+                  combine_urma=None, before_launch=None, num_ai_cores=None):
         if combine_urma is None:
             combine_urma = self.combine_urma
         if combine_urma and low_latency is None:
@@ -193,7 +195,8 @@ class MegaMoECase:
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
+                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch,
+                                      num_ai_cores=num_ai_cores)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
@@ -204,7 +207,8 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch,
+            num_ai_cores=num_ai_cores, shared_routed_post_scale=self.shared_routed_post_scale)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -267,7 +271,7 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
-def check_correctness(case, num_runs, low_latency=None):
+def check_correctness(case, num_runs, low_latency=None, num_ai_cores=None, compare_ai_cores=None):
     buffer = case.buffer
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
     expected_stats = stats.clone()
@@ -277,20 +281,27 @@ def check_correctness(case, num_runs, low_latency=None):
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
         case.y.fill_(float('nan'))
-        output = case.run_fused(stats, low_latency=low_latency)
+        compare_launch = compare_ai_cores is not None and run_idx == 0
+        previous_stats = stats.clone() if compare_launch else None
+        output = case.run_fused(stats, low_latency=low_latency, num_ai_cores=num_ai_cores)
+        if compare_launch:
+            comparison = case.run_fused(previous_stats, out=torch.full_like(output, float('nan')),
+                                        low_latency=low_latency, num_ai_cores=compare_ai_cores)
+            assert torch.equal(comparison.view(torch.int16), output.view(torch.int16)), 'AIC launch sizes produce different outputs'
+            assert torch.equal(previous_stats, stats), 'AIC launch sizes produce different expert counts'
         if seed_offset not in references:
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
-                                              low_latency=low_latency)
+                                              low_latency=low_latency, num_ai_cores=num_ai_cores)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
             if low_latency is None and not case.combine_urma and seed_offset == 0:
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
-                        alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
+                        alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode, num_ai_cores=num_ai_cores)
                         assert torch.equal(alt.view(torch.int16), output.view(torch.int16)), f'low_latency={mode} differs'
                 else:
                     try:
-                        case.run_fused(out=torch.full_like(output, float('nan')), low_latency=True)
+                        case.run_fused(out=torch.full_like(output, float('nan')), low_latency=True, num_ai_cores=num_ai_cores)
                     except RuntimeError:
                         pass
                     else:
@@ -317,11 +328,11 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sample_csv=None):
+def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sample_csv=None, num_ai_cores=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, timer=timer), sample_csv=sample_csv)
-    on_us = profile(partial(case.run_fused, low_latency=low_latency, timer=timer)).dur_us if case.rms_weight is not None else 0.0
+    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, num_ai_cores=num_ai_cores, timer=timer), sample_csv=sample_csv)
+    on_us = profile(partial(case.run_fused, low_latency=low_latency, num_ai_cores=num_ai_cores, timer=timer)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
@@ -417,6 +428,8 @@ def test(local_rank, args):
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
+        case.shared_routed_post_scale = args.shared_routed_post_scale
+
         def prepare(config):
             num_tokens = config[3]
             policy = policies[config]
@@ -433,12 +446,14 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config)
-                    case.run_fused(low_latency=args.low_latency)
+                    case.run_fused(low_latency=args.low_latency, num_ai_cores=args.num_ai_cores)
+                    if not args.skip_correctness and args.compare_ai_cores is not None:
+                        case.run_fused(low_latency=args.low_latency, num_ai_cores=args.compare_ai_cores)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
-                        case.run_fused(low_latency=args.low_latency, timer=timer)
+                        case.run_fused(low_latency=args.low_latency, timer=timer, num_ai_cores=args.num_ai_cores)
                     if args.rms_norm:
-                        case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
+                        case.run_fused(use_rms_norm=False, low_latency=args.low_latency, num_ai_cores=args.num_ai_cores)
                     if (not args.skip_correctness and args.low_latency is None
                             and not case.combine_urma and config[3] <= 4096):
                         case.run_fused(low_latency=True)
@@ -460,16 +475,19 @@ def test(local_rank, args):
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
-                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency,
+                                      num_ai_cores=args.num_ai_cores, compare_ai_cores=args.compare_ai_cores)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
-                                         timer=timer if args.profile_timer else None, sample_csv=sample_csv), once_in_node=True)
+                                         timer=timer if args.profile_timer else None, sample_csv=sample_csv,
+                                         num_ai_cores=args.num_ai_cores), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
                 if args.timer_dir is not None or args.measure_timer:
-                    run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
+                    run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer,
+                                        num_ai_cores=args.num_ai_cores)
                     sync_before_forward(group)
                     alignment = None
                     for iteration in range(args.timer_warmups + 1):
@@ -541,6 +559,11 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
+    parser.add_argument('--shared-routed-post-scale', type=float,
+                        help='exercise the SGLang shared-expert Combine numerics')
+    parser.add_argument('--num-ai-cores', type=int, help='override the active AIC count for MTE')
+    parser.add_argument('--compare-ai-cores', type=int,
+                        help='compare output and expert counters against another MTE launch size')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
@@ -561,7 +584,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile-timer', action='store_true',
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
-    parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--skip-baseline', action='store_true', help='skip the external reference implementation')
     args = parser.parse_args()
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
@@ -573,7 +596,12 @@ if __name__ == '__main__':
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
+    args.skip_correctness |= args.num_correctness_tests == 0
+    if args.compare_ai_cores is not None:
+        if args.skip_correctness:
+            parser.error('--compare-ai-cores requires correctness checks')
+    else:
+        args.skip_correctness |= (args.skip_baseline or args.num_processes == 1) and not args.rms_norm
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

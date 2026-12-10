@@ -7,6 +7,14 @@
 
 namespace deep_gemm::mega_moe {
 
+#ifdef DG_SHARED_POST_SCALE_BITS
+constexpr bool kSGLangSharedExpert = true;
+constexpr float kSGLangRoutedScale = __builtin_bit_cast(float, DG_SHARED_POST_SCALE_BITS);
+#else
+constexpr bool kSGLangSharedExpert = false;
+constexpr float kSGLangRoutedScale = 1.0f;
+#endif
+
 // Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
 template <uint32_t kNumElements, uint32_t kNZVectorStride = 1>
 __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
@@ -51,7 +59,7 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
 }
 
 // Linear1 epilogue: SwiGLU and FP8 quantization
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kSGLangQuant = false>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
@@ -118,6 +126,16 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
         }
 
+        if constexpr (kSGLangQuant) {
+            const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumPairs; ++i) {
+                vector_bfloat16_t rounded;
+                asc_float2bfloat16_rn(rounded, value[i], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_bfloat162float(value[i], rounded, mask_b16, ASC_POSITION_EVEN);
+            }
+        }
+
         // Reduce amax for both 32-channel groups in each SF pair
         #pragma unroll
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
@@ -130,10 +148,11 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_duplicate(bits[0], bits[0], pair_mask_b32);
             asc_duplicate(bits[1], bits[1], pair_mask_b32);
 
-            // Round max(amax, 1e-4) / 448 up to a power of two
+            // Select the group scale using the configured quantization rule.
             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+            if constexpr (not kSGLangQuant)
+                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
                            reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
@@ -144,6 +163,10 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
             // Store FP8 and UE8M0 scales
             vector_fp8_e4m3fn_t value_fp8;
+            if constexpr (kSGLangQuant) {
+                asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
+                asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
+            }
             asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
             asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
                                         reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
@@ -222,17 +245,59 @@ __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
-template <bool kHasShared, bool kCheckSentinel, typename rmsnorm_type>
+template <bool kCheckSentinel, bool kAllRoutesValid>
+__simd_callee__ inline void accumulate_sglang_route(
+    __ubuf__ bfloat16_t*& input, uint32_t row, uint32_t num_routed,
+    uint32_t num_channels, float weight, const vector_bfloat16_t& zero_bf16,
+    vector_uint16_t& sentinel_max, vector_float& sum0, vector_float& sum1
+) {
+    if constexpr (not kAllRoutesValid) {
+        if (row >= num_routed)
+            return;
+    }
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t value;
+    vector_float value0, value1;
+    asc_loadalign_postupdate(value, input, num_channels);
+    if constexpr (kCheckSentinel)
+        asc_max(sentinel_max, sentinel_max, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
+    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+    asc_mul_scalar(value0, value0, weight, mask_b32);
+    asc_mul_scalar(value1, value1, weight, mask_b32);
+    asc_add(sum0, sum0, value0, mask_b32);
+    asc_add(sum1, sum1, value1, mask_b32);
+}
+
+template <bool kHasShared, bool kCheckSentinel, bool kAllRoutesValid, typename rmsnorm_type, typename... RouteWeights>
 __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type*& output_ptr,
                                                         uint32_t channel_idx, uint32_t num_routed, uint32_t num_channels,
                                                         const vector_bfloat16_t& zero_bf16,
-                                                        vector_uint16_t& sentinel_max0, vector_uint16_t& sentinel_max1) {
+                                                        vector_uint16_t& sentinel_max0, vector_uint16_t& sentinel_max1,
+                                                        RouteWeights... route_weights) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_float sum0, sum1;
     auto input_ptr = inputs + channel_idx;
-    if (num_routed > 0) {
+    if constexpr (sizeof...(route_weights) > 0) {
+        static_assert(kHasShared);
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
+        // Consume the weights in slot order without a dynamically indexed VF array.
+        uint32_t row = 0;
+        (accumulate_sglang_route<kCheckSentinel, kAllRoutesValid>(
+             input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16,
+             sentinel_max0, sum0, sum1), ...);
+        // SGLang stores the routed sum in BF16 before scaling and adding shared output.
+        vector_bfloat16_t rounded0, rounded1;
+        asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_float2bfloat16_rn(rounded1, sum1, mask_b32, ASC_POSITION_EVEN);
+        asc_bfloat162float(sum0, rounded0, mask_b16, ASC_POSITION_EVEN);
+        asc_bfloat162float(sum1, rounded1, mask_b16, ASC_POSITION_EVEN);
+        asc_mul_scalar(sum0, sum0, kSGLangRoutedScale, mask_b32);
+        asc_mul_scalar(sum1, sum1, kSGLangRoutedScale, mask_b32);
+    } else if (num_routed > 0) {
         vector_bfloat16_t first;
         asc_loadalign_postupdate(first, input_ptr, num_channels);
         if constexpr (kCheckSentinel)
@@ -295,10 +360,12 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
 // When kCheck512BOnly is true (and 512B chunks arrive atomically), only the second 256B vector of each 512B chunk
 // (holding the 32B tail flag) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
 // Stores max_u16 across checked routed elements into status[status_idx] (0xFFFF iff any checked sentinel remains).
-template <bool kHasShared, bool kCheck512BOnly = false, typename rmsnorm_type>
+template <bool kHasShared, bool kCheck512BOnly = false, bool kAllRoutesValid = false,
+          typename rmsnorm_type, typename... RouteWeights>
 __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                                    uint32_t num_routed, uint32_t num_channels,
-                                                   __ubuf__ uint16_t* status, uint32_t status_idx) {
+                                                   __ubuf__ uint16_t* status, uint32_t status_idx,
+                                                   RouteWeights... route_weights) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     static_assert(not kCheck512BOnly or sizeof(vector_bfloat16_t) == 256);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -311,19 +378,37 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
 
     if constexpr (kCheck512BOnly) {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
-            combine_reduce_sentinel_vec<kHasShared, false>(
-                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
-            combine_reduce_sentinel_vec<kHasShared, true>(
-                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+            combine_reduce_sentinel_vec<kHasShared, false, kAllRoutesValid>(
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1,
+                route_weights...);
+            combine_reduce_sentinel_vec<kHasShared, true, kAllRoutesValid>(
+                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1,
+                route_weights...);
         }
     } else {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector)
-            combine_reduce_sentinel_vec<kHasShared, true>(
-                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+            combine_reduce_sentinel_vec<kHasShared, true, kAllRoutesValid>(
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1,
+                route_weights...);
     }
     asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
     asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
+}
+
+// SGLang Combine after the caller has checked that all input rows are ready.
+template <bool kAllRoutesValid, typename rmsnorm_type, typename... RouteWeights>
+__simd_vf__ inline void vf_combine_reduce_sglang(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+                                                uint32_t num_routed, uint32_t num_channels,
+                                                RouteWeights... route_weights) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_uint16_t unused0, unused1;
+    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector)
+        combine_reduce_sentinel_vec<true, false, kAllRoutesValid>(
+            inputs, output, channel_idx, num_routed, num_channels, zero_bf16, unused0, unused1,
+            route_weights...);
 }
 
 // Combine BF16 inputs in their fixed route order; input stride is num_channels

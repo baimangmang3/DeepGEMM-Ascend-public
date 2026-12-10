@@ -6,7 +6,7 @@
 #include <optional>
 #include <utility>
 
-#include <deep_gemm/layout/mega_gate.hpp>
+#include <deep_gemm/layout/mega_mhc_gate.hpp>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 #include "../jit/jit.hpp"
@@ -23,10 +23,11 @@ struct MegaGateArgs {
     uint32_t num_tokens, num_experts, hidden;
     uint32_t num_topk, num_shared_experts, num_k_splits, num_fixed_rows;
     bool has_bias, has_image_bias, has_mask, has_fixed_routing;
-    bool has_physical_map, has_unmapped_output, has_random_routing;
+    bool has_physical_map, has_unmapped_output, has_random_routing, has_hash_routing;
 };
 
-static void launch_mega_gate(const MegaGateArgs& args) {
+static void launch_mega_gate(const MegaGateArgs& args,
+                             const layout::mega_mhc::KernelArgs* mhc_args = nullptr) {
     const auto& config = args.config;
     const auto& gate = args.gate;
     const bool has_bias = args.has_bias;
@@ -39,6 +40,9 @@ static void launch_mega_gate(const MegaGateArgs& args) {
     const uint32_t num_ai_cores = config.launch_options.num_blocks.value();
     const uint32_t num_tasks_per_row = ceil_div(args.num_experts, config.block_n) * args.num_k_splits;
     const bool pipeline = uint64_t(ceil_div(args.num_tokens, config.block_m)) * num_tasks_per_row > num_ai_cores;
+    if (mhc_args != nullptr)
+        DJ_HOST_ASSERT(not pipeline and (num_ai_cores == kNumAICores or num_ai_cores == layout::mega_mhc::kReducedAICores),
+                       "MegaMHC + Gate requires a single Gate wave on 24 or 32 AICs");
     const uint32_t num_wave_tokens = std::min(args.num_tokens, ceil_div(num_ai_cores, num_tasks_per_row) * config.block_m);
     const uint32_t num_rows = args.num_fixed_rows ? args.num_fixed_rows :
         std::min(64u / args.num_k_splits, ceil_div(num_wave_tokens, 2 * num_ai_cores));
@@ -67,11 +71,13 @@ static void launch_mega_gate(const MegaGateArgs& args) {
         config.block_m, config.block_n, config.mad_m, mad_n, ub_layout.num_bytes, pipeline);
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
 
+    const char* kernel_header = mhc_args != nullptr ? "mega_mhc_gate" : "mega_gate";
+    const char* kernel_symbol = mhc_args != nullptr ? "mega_mhc_gate_kernel" : "mega_gate_impl";
     const auto code = std::format(R"(
-#include <deep_gemm/mega_gate.hpp>
+#include <deep_gemm/{}.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_gate::mega_gate_impl<
+    auto p = reinterpret_cast<void*>(&deep_gemm::{}::{}<
         {}, {},
         {}, {}, {},
         {}, {}, {},
@@ -79,10 +85,11 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}>);
+        {}, {}, {}, {}>);
 }}
 
 )",
+        kernel_header, kernel_header, kernel_symbol,
         args.num_experts, args.hidden / args.num_k_splits,
         config.block_m, config.block_n, config.block_k,
         config.mad_m, mad_n, config.mad_k,
@@ -90,15 +97,16 @@ static void __instantiate() {{
         config.l2_ctrl_a, config.l2_ctrl_b,
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline);
+        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline, args.has_hash_routing);
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
+        .optimize_level = mhc_args != nullptr ? std::optional<std::string>{"3"} : std::nullopt,
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("mega_gate", code, compiler_options);
+        jit->compile_without_load(kernel_header, code, compiler_options);
         return;
     }
-    const auto kernel = jit->compile("mega_gate", code, compiler_options);
+    const auto kernel = jit->compile(kernel_header, code, compiler_options);
 
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
         printf("%s\n", std::format("Mega gate: M={}, N={}, K={}, block={}/{}/{}, splits={}, cores={}, UB={} bytes",
@@ -117,7 +125,12 @@ static void __instantiate() {{
         gm_ptr<uint16_t>{args.hidden, reinterpret_cast<uintptr_t>(args.weight), args.hidden / args.num_k_splits},
         gm_ptr<float>{ub_layout.stride * args.num_k_splits, reinterpret_cast<uintptr_t>(scratch.get()), ub_layout.stride},
         args.num_tokens, gate};
-    launch_replicated(kernel, options, kernel_args);
+    if (mhc_args != nullptr) {
+        using namespace mega_mhc_gate;
+        launch_replicated<kArgStride, kArgCopies>(kernel, options, KernelArgs{*mhc_args, kernel_args});
+    } else {
+        launch_replicated(kernel, options, kernel_args);
+    }
 }
 
 } // namespace deep_gemm

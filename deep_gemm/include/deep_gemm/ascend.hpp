@@ -14,15 +14,15 @@
 
 namespace deep_gemm {
 
-// Read this core's 512B-aligned slice from launch_replicated() without emitting whole-struct DC_PRELOADI.
-template <typename T>
+// Read this core's slice from launch_replicated() without emitting whole-struct DC_PRELOADI.
+template <typename T, uint32_t kStride = kArgCopyStrideBytes, uint32_t kCopies = kNumArgCopies>
 __aicore__ __forceinline__ const T& get_replicated_args() {
-    static_assert(sizeof(T) <= kArgCopyStrideBytes and alignof(T) <= kArgCopyStrideBytes and
-                  kNumArgCopies > 0 and (kNumArgCopies & (kNumArgCopies - 1)) == 0);
+    static_assert(sizeof(T) <= kStride and alignof(T) <= kStride and
+                  kCopies > 0 and (kCopies & (kCopies - 1)) == 0);
     uint32_t idx = asc_get_block_idx();
     if DG_IS_AIV { idx = kNumAICores + idx * 2 + asc_get_sub_block_id(); }
     return *reinterpret_cast<const T*>(
-        static_cast<uintptr_t>(get_para_base()) + (idx & (kNumArgCopies - 1)) * kArgCopyStrideBytes);
+        static_cast<uintptr_t>(get_para_base()) + (idx & (kCopies - 1)) * kStride);
 }
 
 } // namespace deep_gemm

@@ -155,5 +155,46 @@ def test_mega_gate(skip_prof: bool = False) -> None:
     print()
 
 
+@torch.no_grad()
+def test_sglang_mega_gate_routing() -> None:
+    disable_cpu_fallback()
+    torch.manual_seed(1)
+    num_topk = 6
+    # Cover the one-row path and the DSpark3 Target Verify buckets for BS8 through BS256.
+    for num_tokens in (1, 32, 64, 128, 256, 512, 1024):
+        inputs = make_inputs(num_tokens, 5120, 384)
+        token_ids = torch.arange(num_tokens, device='npu')
+        valid = token_ids % 3 != 2
+        logical_ids = (token_ids[:, None] * 3 + torch.arange(num_topk, device='npu')) % 384
+        hash_ids = logical_ids.masked_fill(~valid[:, None], -1)
+        saved_hash_ids = hash_ids.clone()
+        gate_args = {**inputs, 'num_topk': num_topk, 'routed_scaling_factor': 1.5, 'ep_rank': 0}
+
+        # The same entry point retains the legacy result order for existing callers.
+        legacy_ids, legacy_weights = deep_gemm.bf16_mega_gate(
+            **gate_args, use_shared_as_routed=False, num_shared_experts=0, mask=valid)
+        weights, ids = deep_gemm.bf16_mega_gate(**gate_args, valid_token_mask=valid, hash_topk_ids=None)
+        assert torch.equal(ids, legacy_ids)
+        assert torch.equal(weights, legacy_weights)
+
+        output = make_outputs(inputs)
+        weights, ids = deep_gemm.bf16_mega_gate(
+            **gate_args, valid_token_mask=valid, hash_topk_ids=hash_ids,
+            out=(output['topk_idx'], output['topk_weights']))
+        assert ids.data_ptr() == output['topk_idx'].data_ptr()
+        assert weights.data_ptr() == output['topk_weights'].data_ptr()
+        assert torch.equal(saved_hash_ids, hash_ids)
+
+        replica = (token_ids[:, None] * 23333) % inputs['logical_count'][logical_ids]
+        expected_ids = inputs['to_physical_map'][logical_ids, replica].long().masked_fill(~valid[:, None], -1)
+        assert torch.equal(ids, expected_ids)
+        selected_scores = F.softplus(run_reference_gemm(inputs)).sqrt().gather(1, logical_ids)
+        expected_weights = 1.5 * selected_scores / (selected_scores.sum(dim=1, keepdim=True) + 1e-20)
+        expected_weights = expected_weights.masked_fill(~valid[:, None], 0.0)
+        assert calc_diff(weights, expected_weights) < 1e-11
+        assert torch.all(weights.masked_fill(valid[:, None], 0.0) == 0).item()
+
+
 if __name__ == '__main__':
+    test_sglang_mega_gate_routing()
     test_mega_gate()

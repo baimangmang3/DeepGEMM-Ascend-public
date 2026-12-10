@@ -271,13 +271,14 @@ def generate_pyi_file(name: str, root: str, output_dir: str = '.') -> None:
              for p in sorted(Path(root).rglob('*')) if p.is_file() and p.suffix.lower() in EXTS]
     funcs = index_functions(roots)
 
-    # Each m.def becomes a stub; each `m.attr(alias) = m.attr(target)` clones one.
-    bindings: dict[str, Sig] = {}
+    # Keep all m.def overloads; each attribute alias reuses the target signatures.
+    bindings: dict[str, list[Sig]] = {}
     attrs: dict[str, str] = {}
     for root_node in roots:
         for m in matches(Q_CALL, root_node):
             if m['method'][0].text == b'def' and is_module_object(m['object'][0]):
-                bindings[first_string(m['args'][0])] = build_binding(m, funcs)
+                fn_name = first_string(m['args'][0])
+                bindings.setdefault(fn_name, []).append(build_binding(m, funcs))
         for m in matches(Q_ATTR, root_node):
             if (m['lf'][0].text == m['rf'][0].text == b'attr'
                     and is_module_object(m['alias_object'][0]) and is_module_object(m['target_object'][0])):
@@ -289,21 +290,24 @@ def generate_pyi_file(name: str, root: str, output_dir: str = '.') -> None:
             bindings[alias] = bindings[target]
 
     stubs = []
-    for fn_name, f in bindings.items():
-        lines = [f'    {p.name}: {p.type}' + (f' = {p.default}' if p.default is not None else '')
-                 if p.name != '*' else '    *' for p in f.params]
-        body = '\n' + ',\n'.join(lines) + '\n' if lines else ''
-        head = f'def {fn_name}({body}) -> {f.ret}:'
-        if not f.doc:
-            stubs.append(f'{head} ...')
-        elif '\n' in f.doc:
-            doc = '\n'.join(f'    {ln}'.rstrip() for ln in f.doc.split('\n'))
-            stubs.append(f'{head}\n    """\n{doc}\n    """\n    ...')
-        else:
-            stubs.append(f'{head}\n    """{f.doc}"""\n    ...')
+    for fn_name, signatures in bindings.items():
+        for f in signatures:
+            lines = [f'    {p.name}: {p.type}' + (f' = {p.default}' if p.default is not None else '')
+                     if p.name != '*' else '    *' for p in f.params]
+            body = '\n' + ',\n'.join(lines) + '\n' if lines else ''
+            head = f'def {fn_name}({body}) -> {f.ret}:'
+            if len(signatures) > 1:
+                head = '@overload\n' + head
+            if not f.doc:
+                stubs.append(f'{head} ...')
+            elif '\n' in f.doc:
+                doc = '\n'.join(f'    {ln}'.rstrip() for ln in f.doc.split('\n'))
+                stubs.append(f'{head}\n    """\n{doc}\n    """\n    ...')
+            else:
+                stubs.append(f'{head}\n    """{f.doc}"""\n    ...')
 
     content = (f'# Stubs for module: {name}\n\n'
-               'from typing import Any, Optional\n'
+               'from typing import Any, Optional, overload\n'
                'import torch\n\n\n' + '\n\n\n'.join(stubs) + '\n')
 
     output_path = Path(output_dir) / f'{name}.pyi'

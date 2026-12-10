@@ -916,7 +916,7 @@ __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, u
 }
 
 template <bool kHasImageBias, bool kHasMask, bool kHasFixedRouting, bool kHasRandomRouting,
-          uint32_t kNumRows, uint64_t kFlags, uint64_t kRowList>
+          uint32_t kNumRows, uint64_t kFlags, uint64_t kRowList, bool kHashRouting = false>
 __simd_vf__ inline void vf_classify(uint32_t num_rows) {
     const auto rows = reinterpret_cast<__ubuf__ uint32_t*>(kRowList);
     const auto num_routed_rows = rows + 5 * aligned(kNumRows, 8u);
@@ -932,7 +932,9 @@ __simd_vf__ inline void vf_classify(uint32_t num_rows) {
     #pragma clang loop unroll(full)
     for (uint32_t kind = 1; kind < 5; ++ kind) {
         constexpr bool kFeatureEnabled[]{false, kHasImageBias, kHasFixedRouting, kHasRandomRouting, kHasMask};
-        if (kFeatureEnabled[kind]) {
+        if (kHashRouting and kind == 2) {
+            asc_duplicate_scalar(kinds, 2u);
+        } else if (kFeatureEnabled[kind]) {
             vector_uint8_t packed;
             vector_uint32_t flag, value;
             vector_bool selected;

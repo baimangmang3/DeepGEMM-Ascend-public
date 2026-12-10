@@ -51,14 +51,14 @@ static double get_mega_gate_cost(const GemmDesc& d, const GemmConfig& c, uint32_
 }
 
 static std::pair<GemmConfig, uint32_t> get_mega_gate_config(uint32_t m, uint32_t n, uint32_t k, uint32_t num_topk,
-                                                            uint32_t num_shared_experts, bool simple_routing, uint32_t num_fixed_rows) {
+                                                            uint32_t num_shared_experts, bool simple_routing, uint32_t num_fixed_rows, uint32_t num_ai_cores) {
     GemmDesc d{};
     d.m = m;
     d.n = n;
     d.a_dtype = d.b_dtype = at::kBFloat16;
     d.d_dtype = d.cd_dtype = at::kFloat;
     d.major_a = d.major_b = Major::K;
-    d.num_cores = runtime->get_num_sms();
+    d.num_cores = num_ai_cores;
     d.outer_stride_a = d.outer_stride_b = k;
     d.gemm_type = GemmType::Batched;
     d.epilogue_class = std::make_shared<IdentityEpilogue>();

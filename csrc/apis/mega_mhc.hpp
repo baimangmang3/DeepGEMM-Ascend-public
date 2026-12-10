@@ -9,10 +9,23 @@
 #include <torch/torch.h>
 
 #include "../jit_kernels/mega_mhc.hpp"
+#include "mega_gate.hpp"
 
 namespace deep_gemm::mega_mhc {
 
 namespace py = pybind11;
+
+// Explicit opt-in for the 32-row Decode experiment. Routing writes to caller-owned
+// outputs, which can be views into the same MegaMoE buffer as the MXFP8 outputs.
+struct MegaMhcGateRouting {
+    torch::Tensor weight;
+    uint32_t topk;
+    float routed_scaling_factor;
+    int ep_rank;
+    std::tuple<torch::Tensor, torch::Tensor> out;
+    std::optional<torch::Tensor> mask, bias, image_bias, image_token_mask;
+    std::optional<torch::Tensor> hash_topk_ids, to_physical_map, logical_count;
+};
 
 /**
  * Execute shifted mHC, write the next residual/mixes, and apply
@@ -66,7 +79,7 @@ namespace py = pybind11;
  * All other tensors must be contiguous. All tensors must share one NPU device,
  * or all be meta tensors in dry-run, which compiles without loading or launching.
  * H must be a positive multiple of 1024 and fit the kernel UB layout; T must fit in int32.
- * Nonempty execution requires 32 AI cores; T == 0 returns after validation.
+ * Nonempty execution requires at least 24 available AI cores; T == 0 returns after validation.
  */
 static void mega_mhc(const torch::Tensor& x,
                      const torch::Tensor& residual,
@@ -94,7 +107,8 @@ static void mega_mhc(const torch::Tensor& x,
                      const std::optional<torch::Tensor>& y_gemm_sf,
                      const std::optional<torch::Tensor>& y_routed_sf,
                      const std::optional<torch::Tensor>& y_shared_sf,
-                     const int& shared_sf_block_m) {
+                     const int& shared_sf_block_m,
+                     const std::optional<MegaMhcGateRouting>& gate) {
     using namespace layout::mega_mhc;
     constexpr uint32_t kHiddenPerSFWord = 64;
 
@@ -150,6 +164,20 @@ static void mega_mhc(const torch::Tensor& x,
             DJ_HOST_ASSERT(y_sf->stride(0) == 1 and y_sf->stride(1) >= num_tokens and y_sf->stride(1) % 4 == 0,
                            "y_gemm_sf must be column-major with stride(0) == 1 and a T stride divisible by 4 and at least T");
     }
+    std::function<void(const KernelArgs&)> fused_launch;
+    if (gate) {
+        DJ_HOST_ASSERT(num_tokens == mega_mhc_gate::kRows and hidden == mega_mhc_gate::kHidden,
+                       "MegaMHC + Gate expects [32, 5120] activations");
+        DJ_HOST_ASSERT(y_bf16 and y_fp8 and y_routed_sf,
+                       "MegaMHC + Gate requires BF16 and row-major MXFP8 outputs");
+        fused_launch = [&](const KernelArgs& mhc_args) {
+            mega_gate::bf16_mega_gate(
+                *y_bf16, gate->weight, gate->topk, false, 0, gate->routed_scaling_factor, gate->ep_rank,
+                "sqrtsoftplus", gate->mask, gate->bias, gate->image_bias, gate->image_token_mask, std::nullopt,
+                gate->to_physical_map, gate->logical_count, std::nullopt, std::nullopt, gate->out,
+                gate->hash_topk_ids, &mhc_args);
+        };
+    }
     if (num_tokens == 0)
         return;
 
@@ -157,10 +185,24 @@ static void mega_mhc(const torch::Tensor& x,
                     mix_scales, mix_bases, new_prev_mix, new_post_mix, new_comb_res_mix,
                     hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, shifted_prev_mix,
                     rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
-                    y_bf16, y_fp8, y_sf);
+                    y_bf16, y_fp8, y_sf, fused_launch);
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.def("get_mega_mhc_num_ai_cores", []() {
+        return layout::mega_mhc::select_num_ai_cores(runtime->get_num_sms());
+    });
+    using OptionalTensor = std::optional<torch::Tensor>;
+    py::class_<MegaMhcGateRouting>(m, "MegaMhcGateRouting")
+        .def(py::init<torch::Tensor, uint32_t, float, int, std::tuple<torch::Tensor, torch::Tensor>,
+                      OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor,
+                      OptionalTensor, OptionalTensor, OptionalTensor>(),
+             py::arg("weight"), py::arg("topk"), py::kw_only(), py::arg("routed_scaling_factor"),
+             py::arg("ep_rank"), py::arg("out"), py::arg("mask") = std::nullopt, py::arg("bias") = std::nullopt,
+             py::arg("image_bias") = std::nullopt, py::arg("image_token_mask") = std::nullopt,
+             py::arg("hash_topk_ids") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
+             py::arg("logical_count") = std::nullopt);
+
     m.def("mega_mhc",
           &mega_mhc,
           py::arg("x"),
@@ -189,7 +231,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt,
           py::arg("y_shared_sf") = std::nullopt,
-          py::arg("shared_sf_block_m") = 0);
+          py::arg("shared_sf_block_m") = 0,
+          py::kw_only(), py::arg("gate") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_mhc

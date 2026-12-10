@@ -193,9 +193,14 @@ static void fp8_fp4_mega_moe(
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
     bool combine_urma, uint32_t pod_union_sync,
-    const std::function<void()>& before_launch
+    const std::function<void()>& before_launch,
+    const std::optional<float>& shared_routed_post_scale,
+    const std::optional<int>& num_ai_cores
 ) {
     // Config checks
+    DJ_HOST_ASSERT(not shared_routed_post_scale or
+                   (num_shared_experts > 0 and std::isfinite(*shared_routed_post_scale) and not rms_weight),
+                   "shared_routed_post_scale requires shared experts, a finite scale, and no RMSNorm");
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
@@ -215,7 +220,6 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
                    low_latency.value_or(false) and handle.combine_urma_rows.defined()),
                    "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
@@ -282,6 +286,8 @@ static void fp8_fp4_mega_moe(
         .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
+        .shared_routed_post_scale = shared_routed_post_scale,
+        .num_ai_cores = num_ai_cores,
     });
 }
 
@@ -336,7 +342,8 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
-          py::arg("before_launch") = nullptr);
+          py::arg("before_launch") = nullptr, py::arg("shared_routed_post_scale") = py::none(),
+          py::kw_only(), py::arg("num_ai_cores") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

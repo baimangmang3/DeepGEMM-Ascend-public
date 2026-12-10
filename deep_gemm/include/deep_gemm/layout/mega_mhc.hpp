@@ -20,13 +20,23 @@ constexpr uint32_t BLOCK_H = BLOCK_K / kNumRoutes;
 constexpr uint32_t kNumKSplits = 8;
 
 // Split-K partitions
-static_assert(kNumKSplits > 0 && kNumAICores >= kNumKSplits && kNumAICores % kNumKSplits == 0);
-constexpr uint32_t kNumAIVCores = kNumAICores * kNumSubAIVs;
-constexpr uint32_t kNumAICoresPerSplit = kNumAICores / kNumKSplits;
+constexpr uint32_t kReducedAICores = 24;
 
+constexpr uint32_t select_num_ai_cores(uint32_t available_cores) {
+    return available_cores >= kNumAICores ? kNumAICores :
+        available_cores >= kReducedAICores ? kReducedAICores : 0u;
+}
+
+// Intra-block and FFTS slots used after the mHC phase of the fused kernel.
+constexpr uint32_t kGateInputReadyFlag = 13;
+constexpr uint32_t kGateWaveFlagBase = 14;
+constexpr uint32_t kGateInputBarrier = 3;
+constexpr uint32_t kGateWaveBarrierBase = 4;
 // Fixed Prenorm L0C residency budget per AIC, independent of the M block size
 constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
-constexpr uint32_t kNumTokensPerChunk = kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * kNumAICoresPerSplit;
+constexpr __aicore__ uint32_t tokens_per_chunk(uint32_t cores_per_split) {
+    return kNumPrenormL0CBytes / (BLOCK_N * sizeof(float)) * cores_per_split;
+}
 
 // Host/device argument packs for the Mix and Norm/Quant consumers
 struct MixArgs {
@@ -87,29 +97,36 @@ struct WorkspaceBuffer {
 
 constexpr uint32_t kWorkspaceBlockM = 64;
 
+// On 24 AICs, three producers own a split. Their M stride must
+// be a multiple of the workspace tile for the batched HC sum stores.
+constexpr __aicore__ uint32_t workspace_rows(uint32_t num_ai_cores, uint32_t block_m) {
+    return num_ai_cores == kReducedAICores ? block_m : kWorkspaceBlockM;
+}
+
 // Prenorm/HC workspace M order is [M block, K split, row within block]
-template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1, uint32_t kRows = kWorkspaceBlockM>
 constexpr __aicore__ uint64_t get_workspace_m_idx(uint32_t m_idx, uint32_t k_split_idx = 0) {
-    static_assert(BLOCK_M > 0 && kWorkspaceBlockM % BLOCK_M == 0);
-    return (uint64_t(m_idx / kWorkspaceBlockM) * kNumKSplits + k_split_idx) * kWorkspaceBlockM + m_idx % kWorkspaceBlockM;
+    static_assert(BLOCK_M > 0 && kRows % BLOCK_M == 0);
+    return (uint64_t(m_idx / kRows) * kNumKSplits + k_split_idx) * kRows + m_idx % kRows;
 }
 
-template <uint32_t SHAPE_N>
+template <uint32_t SHAPE_N, uint32_t kRows = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_prenorm_split_stride_bytes() {
-    return kWorkspaceBlockM * SHAPE_N * sizeof(float);
+    return kRows * SHAPE_N * sizeof(float);
 }
 
+template <uint32_t kRows = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_split_stride_bytes() {
-    return kWorkspaceBlockM * sizeof(float);
+    return kRows * sizeof(float);
 }
 
-template <uint32_t kNumKSplits, uint32_t M_STRIDE>
+template <uint32_t kNumKSplits, uint32_t M_STRIDE, uint32_t kRows = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
-    static_assert(M_STRIDE % kWorkspaceBlockM == 0);
+    static_assert(M_STRIDE % kRows == 0);
     return M_STRIDE * kNumKSplits * sizeof(float);
 }
 
-// Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
+// Prenorm [ceil(M/tile), splits, tile, N], then HC [ceil(M/tile), splits, tile]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
 template <uint32_t SHAPE_N, uint32_t kNumKSplits>
 struct MegaHCWorkspaceLayout {
@@ -119,8 +136,8 @@ struct MegaHCWorkspaceLayout {
     const WorkspaceBuffer rms_sqr_sum{hc_sqr_sum.offset + hc_sqr_sum.num_elements, num_rows};
     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
 
-    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
+    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m, uint32_t workspace_block_m = kWorkspaceBlockM)
+        : num_rows(((uint64_t(shape_m) + workspace_block_m - 1) / workspace_block_m) * kNumKSplits * workspace_block_m) {}
 };
 
 } // namespace deep_gemm::layout::mega_mhc
