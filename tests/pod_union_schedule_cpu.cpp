@@ -6,7 +6,7 @@
 
 namespace layout = deep_gemm::mega_moe::layout;
 namespace sched = deep_gemm::mega_moe::sched;
-using deep_gemm::kNumAICores;
+using deep_gemm::mega_moe::kNumAICores;
 
 constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3};
 constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};

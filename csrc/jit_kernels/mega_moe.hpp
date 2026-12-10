@@ -77,12 +77,12 @@ static void __instantiate() {{
         args.before_launch();
     const auto stream = get_current_npu_stream();
     if (args.urma_channels != nullptr) {
-        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+        jit->launch(kernel, {.stream = stream, .num_blocks = mega_moe::kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                     args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
         return;
     }
-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+    jit->launch(kernel, {.stream = stream, .num_blocks = mega_moe::kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
 }
