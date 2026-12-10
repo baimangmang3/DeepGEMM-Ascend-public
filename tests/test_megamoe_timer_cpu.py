@@ -120,7 +120,7 @@ class TimerTests(unittest.TestCase):
                 yield {}, lambda: events.append('sleep')
                 events.append('validated')
         def native(*_args, **kwargs):
-            backends.append(kwargs['combine_urma'])
+            backends.append(kwargs['low_latency'])
             if kwargs['before_launch'] is not None:
                 kwargs['before_launch']()
             events.append('kernel')
@@ -129,10 +129,10 @@ class TimerTests(unittest.TestCase):
         case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
                                transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
-                               buffer=None, activation_clamp=10, combine_urma=False)
+                               buffer=None, activation_clamp=10)
         case.run_fused = MethodType(scope['run_fused'], case)
         buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
-        self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)
+        self.assertIs(case.run_fused(timer=buffer, low_latency=True), case.y)
         self.assertEqual(events, ['context', 'zero', 'sleep', 'kernel', 'validated'])
         events.clear()
         case.run_fused(before_launch=lambda: events.append('supplied'))
@@ -141,7 +141,7 @@ class TimerTests(unittest.TestCase):
         case.clock_align = None
         case.run_fused()
         self.assertEqual(events, ['kernel'])
-        self.assertEqual(backends, [True, False, False])
+        self.assertEqual(backends, [True, None, None])
 
     def test_clock_offset_uses_minimum_valid_rtt(self):
         source = TIMER_MODULE.with_name('clock_align.py').read_text(encoding='utf-8')

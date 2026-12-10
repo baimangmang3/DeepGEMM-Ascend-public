@@ -192,7 +192,6 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    bool combine_urma, uint32_t pod_union_sync,
     const std::function<void()>& before_launch
 ) {
     // Config checks
@@ -202,20 +201,16 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
-    DJ_HOST_ASSERT(pod_union_sync == 0 or low_latency.value_or(false),
-                   "POD Union 4x4 requires explicit low_latency=True (rank={})", rank_idx);
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts, pod_union_sync).config);
+                                                              hidden, intermediate_hidden, num_shared_experts, 0).config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
-                   low_latency.value_or(false) and handle.combine_urma_rows.defined()),
-                   "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
 
     // Registered allocations must remain valid until completion
     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
@@ -279,8 +274,8 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
-        .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_channels = handle.combine_urma_rows.defined() ? handle.allocation->urma->device_channels : nullptr,
+        .urma_rows = handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
     });
 }
@@ -335,7 +330,7 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
+          py::arg("timer") = py::none(),
           py::arg("before_launch") = nullptr);
 }
 
