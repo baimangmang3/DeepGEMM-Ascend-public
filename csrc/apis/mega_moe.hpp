@@ -59,8 +59,10 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    const bool atomic_512b_combine;
 
-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
+    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
+               bool atomic_512b_combine = false): atomic_512b_combine(atomic_512b_combine) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
         allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
@@ -276,6 +278,7 @@ static void fp8_fp4_mega_moe(
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
         .urma_channels = handle.combine_urma_rows.defined() ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .atomic_512b_combine = handle.atomic_512b_combine,
         .before_launch = before_launch,
     });
 }
@@ -283,8 +286,9 @@ static void fp8_fp4_mega_moe(
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
-        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
-             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, bool>(),
+             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"),
+             py::arg("atomic_512b_combine") = false)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
