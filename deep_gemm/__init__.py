@@ -164,4 +164,5 @@ from .locality_domain import (
 # TileLang kernel implementations
 from .tilelang_ops import tf32_hc_prenorm_gemm
 
-_C.init(__version__, get_library_root_path())
+# A renamed wheel needs its own JIT signature alongside the original package.
+_C.init(f'{__name__}:{__version__}' if __name__ != 'deep_gemm' else __version__, get_library_root_path())

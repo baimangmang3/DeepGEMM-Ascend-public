@@ -18,6 +18,10 @@
 #include <deep_jit/backend/ascend/driver.hpp>
 #include "urma.hpp"
 
+#ifndef DG_HCCL_MEMORY_TAG_PREFIX
+#define DG_HCCL_MEMORY_TAG_PREFIX "deep_gemm_mega_moe_"
+#endif
+
 #define DG_HCCL_CHECK(cmd) \
 do { \
     const auto result = (cmd); \
@@ -121,7 +125,7 @@ private:
 
         // NOTES: Ranks must match process-wide registration order, including subgroup allocations
         static std::atomic<uint32_t> next_tag_idx = 0;
-        memory_tag = "deep_gemm_mega_moe_" + std::to_string(next_tag_idx.fetch_add(1));
+        memory_tag = DG_HCCL_MEMORY_TAG_PREFIX + std::to_string(next_tag_idx.fetch_add(1));
         DG_HCCL_CHECK(HcclCommMemReg(comm, memory_tag.c_str(), &memory, &memory_handle));
 
         peer_ptrs[rank_idx] = reinterpret_cast<uint64_t>(buffer);
