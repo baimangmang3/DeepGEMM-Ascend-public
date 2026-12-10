@@ -2262,6 +2262,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
     }
+    // All inbox stores are fenced before each AIV1 publishes its lane epoch.
+    // Publish the rank epoch before reducing so peers can observe it during Combine.
+    const auto publish_inbox_drained = [&]() __aicore__ {
+        if constexpr (kConfig.block0_mte_inbox) {
+            if (core_idx != 0)
+                return;
+            for (uint32_t lane = 1; lane < kNumAICores; ++lane) {
+                const auto lane_drained = kWorkspace.dispatch_inbox_lane_drained.get_ptr(buffer, lane);
+                comm::wait_until([&]() __aicore__ {
+                    if (asc_load_dev(lane_drained) == current_epoch)
+                        return true;
+                    comm::backoff();
+                    return false;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+            }
+            asc_store_dev(kWorkspace.dispatch_inbox_drained.get_ptr(buffer), current_epoch);
+        }
+    };
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
@@ -2278,6 +2296,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     auto urma_drain = urma::DrainState::capture(jetty_state);
+    publish_inbox_drained();
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
@@ -2306,6 +2325,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
+    publish_inbox_drained();
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if constexpr (kSentinel) {
             while (epi.phase != sched::BlockPhase::kDone and
@@ -2321,20 +2341,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     if constexpr (kConfig.block0_mte_inbox) {
         timer.start(AIV_FINAL_CROSS_RANK_WAIT);
-        // Publish our rank's completion before waiting for any peer. Combine
-        // has already submitted its final writes and finished consuming inputs.
-        if (core_idx == 0) {
-            for (uint32_t lane = 1; lane < kNumAICores; ++lane) {
-                const auto lane_drained = kWorkspace.dispatch_inbox_lane_drained.get_ptr(buffer, lane);
-                comm::wait_until([&]() __aicore__ {
-                    if (asc_load_dev(lane_drained) == current_epoch)
-                        return true;
-                    comm::backoff();
-                    return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-            }
-            asc_store_dev(kWorkspace.dispatch_inbox_drained.get_ptr(buffer), current_epoch);
-        }
         for (uint32_t slot = 0; slot < kInboxPeersPerLane; ++slot) {
             const auto drained = peer_inbox_drained[slot];
             if (drained == nullptr)
