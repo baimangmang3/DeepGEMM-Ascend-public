@@ -79,7 +79,7 @@ struct DrainState {
     }
 };
 
-template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
+template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone, uint32_t kJettyCoreCount = kNumAICores>
 struct Jetty {
     static_assert(kNumWQEStages > 0 and kNumWQEPerStage > 0);
     static_assert(kWQEDone.base + kNumWQEStages <= kNumPipeEvents);
@@ -143,7 +143,7 @@ struct Jetty {
         state->cached_channels = 0;
         const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
-                           combine_lane_table_offset(lane, kNumAICores, kNumRanks);
+                           combine_lane_table_offset(lane, kJettyCoreCount, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
         assert(channel->sqNum > 0 and channel->cqNum > 0);
         const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
@@ -168,7 +168,7 @@ struct Jetty {
 
         for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++ peer_idx) {
             auto& peer = state->peers[peer_idx];
-            const auto handle = asc_load_dev(table + kNumAICores + peer_idx);
+            const auto handle = asc_load_dev(table + kJettyCoreCount + peer_idx);
             peer.size = 0;
             if (handle == 0)
                 continue;

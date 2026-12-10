@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deep_gemm/common.hpp>
+
 namespace AscendTimer {
 // v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
 constexpr int TIMER_PROTOCOL_VERSION = 8;
@@ -37,7 +39,7 @@ enum DynamicTimingType {
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
 // counts on overflow so the host rejects partial traces (e.g. skewed routing).
 constexpr int MAX_DYNAMIC_ITER = 8192;
-constexpr int N_CORE_COUNT = 96;
+constexpr int N_CORE_COUNT = 3 * deep_gemm::mega_moe::kNumAICores;
 constexpr int COUNTERS_PER_CORE =
     ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
 constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
