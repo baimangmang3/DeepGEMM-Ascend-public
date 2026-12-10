@@ -36,6 +36,7 @@ public:
     std::unique_ptr<UrmaChannels> urma;
 
 private:
+    void* allocation_base = nullptr;  // Retained with the process-lifetime registration.
     std::string group_name;
     HcclComm comm = nullptr;
     HcclMemHandle memory_handle = nullptr;
@@ -116,9 +117,9 @@ private:
         constexpr size_t padding = kSymBufferAlignmentBytes - 1;
         DJ_HOST_ASSERT(num_bytes <= std::numeric_limits<size_t>::max() - padding);
         size_t capacity = num_bytes + padding;
-        void* allocation = nullptr;
-        DJ_ACL_CHECK(aclrtMalloc(&allocation, capacity, ACL_MEM_MALLOC_HUGE_FIRST));
-        buffer = std::align(kSymBufferAlignmentBytes, num_bytes, allocation, capacity);
+        DJ_ACL_CHECK(aclrtMalloc(&allocation_base, capacity, ACL_MEM_MALLOC_HUGE_FIRST));
+        void* slice = allocation_base;
+        buffer = std::align(kSymBufferAlignmentBytes, num_bytes, slice, capacity);
         DJ_HOST_ASSERT(buffer != nullptr);
         DJ_ACL_CHECK(aclrtMemset(buffer, num_bytes, 0, num_bytes));
 

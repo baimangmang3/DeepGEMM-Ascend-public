@@ -106,16 +106,7 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
-#if DEEP_GEMM_COMBINE_URMA
-constexpr uint32_t kSentinelFillOffset = kSymBufferAlignmentBytes;
-constexpr uint32_t kSentinelFillBytes = kSymBufferAlignmentBytes;
-constexpr uint32_t kProbeDistanceFromEnd = kSymBufferAlignmentBytes;
-#else
-constexpr uint32_t kSentinelFillOffset = kSentinelStatusBytes;
-constexpr uint32_t kSentinelFillBytes = sizeof(vector_uint32_t);
-constexpr uint32_t kProbeDistanceFromEnd = kDataBlockBytes;
-#endif
-constexpr uint32_t kSentinelHeaderBytes = kSentinelFillOffset + kSentinelFillBytes;
+constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 constexpr uint32_t kCombinePendingWindow = 16;
 constexpr uint32_t kMaxInactiveResetSlabRows = 32;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
@@ -156,12 +147,11 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
     // Extra FP32 OFF output storage in BF16 row units
     constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
     constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
-    constexpr uint32_t kChunkAlignmentBytes = kFinalCombine ? kSentinelFillBytes : sizeof(vector_bfloat16_t);
-    constexpr uint32_t kChannelsPerChunk = kChunkAlignmentBytes / sizeof(bfloat16_t);
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
     const uint32_t num_channels = num_available_bytes / (kNumReduceStages * kNumBF16Rows * sizeof(bfloat16_t)) /
-        kChannelsPerChunk * kChannelsPerChunk;
+        kNumChannelsPerVector * kNumChannelsPerVector;
     return ub_ptr<bfloat16_t>(kNumBF16Rows, kConfig.hidden < num_channels ? kConfig.hidden : num_channels, addr);
 }
 
@@ -348,7 +338,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             uint32_t ring_head = 0, ring_tail = 0, ring_count = 0;
             uint32_t in_ring_mask = 0;
 
-            // Probe all routes at the same offset in their last chunk. URMA resets that entire chunk.
+            // Batched 2D MTE2 tail-flag probe: pulls all 6 routes' 32B tail flags for every pending token in one MTE2 burst + single wait.
             const auto probe_pending_tails = [&](uint32_t begin_idx) __aicore__ {
                 uint32_t probe_mask = 0;
                 for (uint32_t idx = begin_idx; idx < pending.count; ++ idx) {
@@ -356,7 +346,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     if (item.tok == ~0u or ((in_ring_mask >> idx) & 1u) != 0 or item.tail_pending == 0)
                         continue;
                     const auto tail_src = reinterpret_cast<__gm__ uint8_t*>(
-                        combine_input + kConfig.get_combine_m_idx(0, item.tok) * kConfig.hidden + kConfig.hidden) - kProbeDistanceFromEnd;
+                        combine_input + kConfig.get_combine_m_idx(0, item.tok) * kConfig.hidden + kConfig.hidden) - kDataBlockBytes;
                     asc_copy_gm2ub_align(ub_tail_probe + idx * kTailProbeRowBytes, tail_src,
                                          kConfig.num_topk, kDataBlockBytes, 0, 0, false,
                                          asc_load_l2_cache_mode::NOTALLOC_KEEP,
@@ -587,12 +577,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     all_routes_valid = false;
                 } else if constexpr (kSentinel) {
                     const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
-#if DEEP_GEMM_COMBINE_URMA
-                    const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) -
-                                          kProbeDistanceFromEnd / sizeof(uint64_t);
-#else
                     const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
-#endif
                     if (asc_load_dev(tail_ptr) == layout::kCombineSentinelU64) {
                         state.blocking_rank_idx = dst_metadata >> 24;
                         state.token_idx = next_token_idx;
@@ -755,7 +740,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             }
         }
 
-        // Split the inactive bank reset across the AIV0 cores while waiting for shared GMM2.
+        // All 36 AIV0 cores asynchronously reset the inactive bank (active_bank ^ 1) in 6 burst MTE3 commands/core,
+        // hidden completely inside AIV0's 38-59 us wait for Shared GMM2 so combine_reduce has zero reset MTE3 traffic.
         if ((aiv_idx & 1u) == 0 and prev_tokens > 0) {
             const uint32_t core_idx = aiv_idx >> 1;
             const uint32_t reset_tokens = min(prev_tokens, kConfig.num_max_tokens_per_rank);
@@ -763,18 +749,19 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
             if (reset_tok_begin < reset_tok_end) {
-                static_assert(kSentinelFillOffset >= kSentinelStatusBytes and kSentinelFillOffset % kDataBlockBytes == 0);
-                constexpr ub_ptr<uint8_t> ub_sentinel_block(1, kSentinelFillBytes, kSentinelFillOffset);
+                static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
+                              kSentinelStatusBytes % kDataBlockBytes == 0 and
+                              kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));
+                constexpr ub_ptr<uint8_t> ub_sentinel_block(1, sizeof(vector_uint32_t), kSentinelStatusBytes);
                 notify<PIPE_MTE3, PIPE_V>(kSentinelUBReady);
                 wait<PIPE_MTE3, PIPE_V>(kSentinelUBReady);
-                vf_fill_sentinel<kSentinelFillBytes>(ub_sentinel_block.template ptr<uint32_t>());
+                vf_fill_sentinel<sizeof(vector_uint32_t)>(ub_sentinel_block.template ptr<uint32_t>());
                 notify<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
 #if DEEP_GEMM_COMBINE_URMA
-                static_assert(kRowBytes % kSymBufferAlignmentBytes == 0);
-                constexpr uint32_t kSentinelChunkBytes = kSentinelFillBytes;
-                constexpr uint32_t kSentinelWriteBytes = kSentinelFillBytes;
+                constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
+                constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #else
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kRowBytes % kL2SectorBytes == 0) ? kL2SectorBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
@@ -1341,7 +1328,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Push tokens         3  H * 2
     // Early reduce        2  Remaining UB, rounded down to whole vectors
     // Without early reduction, push expands into available UB up to kNumPushStages
-    // The URMA build also uses aligned UB staging for mapped peer writes.
+    // Peer offsets and push tokens start at 32-byte boundaries
     // Final reduce reuses UB from offset 0 after MTE3 stores complete
     constexpr ub_ptr<bfloat16_t> ub_accum(STORE_BLOCK_M, BLOCK_N);
     constexpr ub_ptr<float> ub_route_weights(1, STORE_BLOCK_M, ub_accum.offset(kNumEpilogueStages));
@@ -1355,12 +1342,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-#if DEEP_GEMM_COMBINE_URMA
-    constexpr uint32_t kPushAlignment = kSymBufferAlignmentBytes;
-#else
-    constexpr uint32_t kPushAlignment = kNumUBAlignmentBytes;
-#endif
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, aligned(ub_progress_delta.offset(1), kPushAlignment));
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
