@@ -172,6 +172,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
         static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
 
+#if DEEP_GEMM_PACKED_COMBINE
+        // Each core already scans all routes. Count earlier experts during that
+        // scan so the compact return layout needs no cross-core prefix barrier.
+        if (expert_begin != 0 and thread_idx == 0)
+            ub_expert_send_count[0] = 0;  // Outside this core's expert interval.
+        uint32_t earlier = 0;
+#endif
         // Zero this core's expert counters
         for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
@@ -201,17 +208,31 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp; token_topk_idx < num_tokens * kConfig.num_topk; token_topk_idx += layout::kNumDispatchThreads - kNumThreadsPerWarp) {
                 const auto expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 assert(expert_idx == ~uint32_t{0} or expert_idx < kConfig.num_experts);
+#if DEEP_GEMM_PACKED_COMBINE
+                earlier += expert_idx < expert_begin;
+                // Only the expert owner writes a valid route after slot allocation.
+                if (core_idx == 0 and expert_idx == ~uint32_t{0})
+                    *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) = ~uint32_t{0};
+#else
                 // Core 0 initializes every route's destination before publishing this epoch
                 if (core_idx == 0)
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
                         expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
+#endif
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
                 expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
             }
+#if DEEP_GEMM_PACKED_COMBINE
+            if (expert_begin != 0) {
+                const uint32_t warp_earlier = asc_reduce_add(earlier);
+                if (thread_idx % kNumThreadsPerWarp == 0)
+                    asc_atomic_add(ub_expert_send_count, warp_earlier);
+            }
+#endif
         }
-        // Retire each core's staging; core 0 also retires all route initialization
+        // Retire each core's staging before reading the expert counts and slots.
         asc_threadfence();
         asc_syncthreads();
         if (core_idx == 0 and thread_idx == 0) {
@@ -243,10 +264,23 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
+#if DEEP_GEMM_PACKED_COMBINE
+            uint32_t return_base = expert_begin == 0 ? 0 : ub_expert_send_count[0];
+            for (uint32_t e = expert_begin; e < expert_idx; ++e)
+                return_base += ub_expert_send_count[e];
+#endif
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+#if DEEP_GEMM_PACKED_COMBINE
+                const uint32_t return_row = return_base + slot_idx;
+                asc_stcg(kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx),
+                         (dst_rank_idx << 24) | return_row);
+                const uint32_t route = layout::pack_return_route(token_topk_idx / kConfig.num_topk, return_row);
+#else
+                const uint32_t route = token_topk_idx;
+#endif
                 const auto dst_meta_ptr = kLowLatency
                     ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
                         meta_bank * layout::kFastSrcMetadataBankElems +
@@ -254,7 +288,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     : kWorkspace.src_token_metadata.get_ptr(remote_base,
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
                 asc_stcg(dst_meta_ptr,
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | route);
             }
         }
         if constexpr (not kLowLatency) {

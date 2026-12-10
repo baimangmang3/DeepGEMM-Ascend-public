@@ -71,6 +71,12 @@ struct PodV4Rows {
     uint32_t begin, end;  // 当前 block 内的行区间
     uint32_t expert_group_begin, group_tokens;
     uint32_t first_src_rank, src_prefix;
+
+    // Pull passes keep their original order. In a mixed block, place the
+    // lower physical ranks first, even when their pass runs second.
+    __aicore__ constexpr uint32_t dst_begin(uint32_t block_rows) const {
+        return first_src_rank == 0 || begin == end ? 0 : block_rows - (end - begin);
+    }
 };
 
 template <const auto& kWorkspace, bool kLowLatency>

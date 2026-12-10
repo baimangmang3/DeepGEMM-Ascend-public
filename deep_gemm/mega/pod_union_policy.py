@@ -20,8 +20,8 @@ def select_pod_union_flash_policy(num_tokens: int, *, ep: int, local_ranks: int,
             != (64, 8, 5120, 2304, 384, 6, 1)):
         return PodUnionFlashPolicy(False, None)
     urma_min = int(os.environ.get('DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS', '32'))
-    if num_tokens in (32, 64, 128, 256) and num_tokens >= urma_min:
+    if num_tokens == 512 or (num_tokens in (32, 64, 128, 256) and num_tokens >= urma_min):
         return PodUnionFlashPolicy(True, None)
-    if num_tokens in (512, 1024):
+    if num_tokens == 1024:
         return PodUnionFlashPolicy(True, 'v5')
     return PodUnionFlashPolicy(False, None)
