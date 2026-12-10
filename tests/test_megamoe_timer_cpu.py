@@ -24,11 +24,11 @@ class Raw:
             self.data.update({
                 base: 1000,
                 base + 1: 6000,
-                base + timer.VERSION_OFFSET: timer.TIMER_PROTOCOL_VERSION,
+                base + timer.VERSION_OFFSET: timer.LEGACY_PROTOCOL_VERSION,
             })
 
     def __len__(self):
-        return timer.TOTAL_BUFFER_SIZE
+        return timer.V8_BUFFER_SIZE
 
     def __getitem__(self, index):
         return self.data.get(index, 0)
@@ -124,7 +124,7 @@ class TimerTests(unittest.TestCase):
             if kwargs['before_launch'] is not None:
                 kwargs['before_launch']()
             events.append('kernel')
-        scope = dict(deep_gemm=SimpleNamespace(fp8_fp4_mega_moe=native))
+        scope = dict(deep_gemm=SimpleNamespace(fp8_fp4_mega_moe=native), reset_timer=lambda _: events.append('zero'))
         exec(compile(ast.Module(body=[method], type_ignores=[]), 'run_fused', 'exec'), scope)
         case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
@@ -158,7 +158,7 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
+        self.assertEqual(trace['metadata']['timer_protocol'], timer.LEGACY_PROTOCOL_VERSION)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
@@ -267,7 +267,7 @@ class TimerTests(unittest.TestCase):
         raw.data[timer.VERSION_OFFSET] = 2
         with self.assertRaisesRegex(ValueError, 'timer version'):
             timer.decode(raw)
-        raw.data[timer.VERSION_OFFSET] = timer.TIMER_PROTOCOL_VERSION
+        raw.data[timer.VERSION_OFFSET] = timer.LEGACY_PROTOCOL_VERSION
         raw.event(2, 'AIV_DISPATCH_BLOCK', 1600, 1800, timer.MAX_DYNAMIC_ITER + 1)
         with self.assertRaisesRegex(ValueError, 'truncated'):
             timer.decode(raw)

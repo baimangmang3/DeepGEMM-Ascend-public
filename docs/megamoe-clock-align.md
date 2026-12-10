@@ -1,6 +1,6 @@
 # MegaMoE 算子前时钟对齐
 
-保持原生 MegaMoE kernel、打点位置和 v4 timer，仅为融合算子增加可选的设备时钟校准和定时放行。EP64 默认开启。
+保持 MegaMoE 打点位置和区间含义，为融合算子增加可选的设备时钟校准和定时放行。EP64 默认开启。
 
 ```bash
 bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
@@ -14,7 +14,7 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
 
 native 在JIT编译完成后调用 `before_launch`。回调先等待当前stream上的输入准备和timer清零完成，执行校准，再在当前stream排队sleep-until-tick，紧接融合launch。JIT冷编译及timer清零不会落在定时放行之后。组内所有rank必须以相同顺序调用；校准超时或错过deadline会报错，不把失效对齐当作成功。
 
-沿用原 `allocate_timer(device)`、原生v4缓冲布局及逐事件GM打点。测试helper在每次timer-on调用前清零原buffer；timer-off传None，仍走原无打点编译特化。设备端timer不作修改。
+本分支 `--timer 1` 改用 TileXR RecordMarker 和 v9 缓冲区；测试 helper 在每次调用前用 `reset_timer()` 保留描述符并清状态。timer-off 传 None，仍走无打点编译特化。clock 校准与 timer 记录独立，详见 [RecordMarker 接入说明](megamoe-tilexr-recordmarker.md)。
 
 CSV保留本地cycle，JSON根据校准偏移映射到共同rank0 tick参考系，并保存offset、估计误差界和release记录。校准后release时间戳极差不能直接解释成物理跨卡时钟精度。未开启clock时，trace保持原rank-relative坐标。
 
@@ -37,5 +37,5 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 180 部署对远端 worker 使用固定命令格式。所有 rank 从同一 Git 快照的 `tests/ep64-clock-align.default` 读取默认值，当前为 `1`。需要关闭对齐做对照时，使用将该文件设为 `0` 的测试快照。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。
 
-本分支保留 URMA V5 的 timer v4、tile tag 和物理核轨道；校准只改变 JSON 的时间坐标，CSV 仍保留本地 cycle。
-历史 v3 部署与本分支不能混用 timer buffer 或解码器，更新时须使用同版本的扩展、JIT 头文件和 Python 模块。
+本分支保留 URMA V5 的 tile tag 和物理核轨道，timer 内存格式升级为 v9；校准只改变 JSON 的时间坐标，CSV 仍保留本地 cycle。
+历史部署与本分支不能混用 timer buffer、扩展或解码器，更新时须使用同版本的扩展、JIT 头文件和 Python 模块。

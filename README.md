@@ -252,9 +252,10 @@ python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 4096 --timer-dir "$TRA
 自己的脚本可以直接传 `timer=`：
 
 ```python
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.timer import allocate_timer, reset_timer, export_trace
 
 timer = allocate_timer(y.device)
+reset_timer(timer)  # 每次采样前清状态，保留 TileXR descriptor
 deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
@@ -294,7 +295,9 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 要验双行分支，可用单机 EP8 的上面命令先采 BS1024，再在 EP64 上把 `--routing balanced` 换成 `--routing skew`
 单独采一组 BS1024，并跑同路由的原版对照。只有 trace 确认 `dispatch_rows=2` 才算实机覆盖了分支。
 
-#### Timer v8 泳道和完成边界
+#### Timer v9：TileXR 打点、泳道和完成边界
+
+本分支 `--timer 1` 使用 TileXR 原生 `RecordMarker<Slot, EventId>()` 记录全部原有事件，保留 v8 的事件与标签含义。用法、内存开销、SDK 来源和验证边界见 [TileXR RecordMarker 说明](docs/megamoe-tilexr-recordmarker.md)。
 
 每个物理核组按 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 顺序显示。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
 

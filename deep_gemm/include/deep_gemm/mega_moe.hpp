@@ -1471,7 +1471,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
-    int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
+    uint32_t dispatch_trace = 0, swiglu_trace = 0, combine_trace = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
     bool combine_has_urma = false;
     const auto wait_for_stores = []() __aicore__ {
@@ -1617,7 +1617,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
                 if (dispatch_rows == 0)
-                    dispatch_start = asc_get_system_cycle();
+                    dispatch_trace = timer.begin(AIV_DISPATCH_BLOCK);
                 dispatch_rows += rows;
                 dispatch_pairs += rows == 2;
             }
@@ -1665,7 +1665,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer) {
                 if (dispatch_rows != 0) {
                     wait_for_stores();
-                    timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows,
+                    timer.complete(AIV_DISPATCH_BLOCK, dispatch_trace, pull.pool_block_idx, dispatch_rows,
                                    0, v4_mixed ? v4_pass : 0, dispatch_pairs);
                     dispatch_rows = dispatch_pairs = 0;
                 }
@@ -1755,7 +1755,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
                 if constexpr (kTimer) {
                     if (stage_idx == 0)
-                        swiglu_start = asc_get_system_cycle();
+                        swiglu_trace = timer.begin(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE);
                 }
                 copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
                               stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
@@ -1772,7 +1772,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (is_shared) {
                 if constexpr (kTimer) {
                     if (stage_idx == 0)
-                        swiglu_start = asc_get_system_cycle();
+                        swiglu_trace = timer.begin(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE);
                 }
                 vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
@@ -1808,7 +1808,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer) {
                 wait_for_stores();
                 timer.complete(is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE,
-                               swiglu_start, pool_block_idx, epi.valid_m, n_block_idx);
+                               swiglu_trace, pool_block_idx, epi.valid_m, n_block_idx);
             }
             epi.m_idx_in_block = 0;
         }
@@ -1869,7 +1869,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             if constexpr (kTimer) {
                 if (combine_rows++ == 0)
-                    combine_start = asc_get_system_cycle();
+                    combine_trace = timer.begin(AIV_COMBINE_BLOCK);
             }
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
@@ -1930,7 +1930,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
 #endif
                     wait_for_stores();
-                    timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
+                    timer.complete(AIV_COMBINE_BLOCK, combine_trace, pool_block_idx, combine_rows,
                                    0, v4_mixed ? v4_pass : 0, 0, combine_has_urma);
                     combine_rows = 0;
                     combine_has_urma = false;

@@ -1,15 +1,18 @@
-"""Allocate and decode native MegaMoE traces. The decoder does not require torch."""
+"""分配 TileXR RecordMarker 计时缓冲并解码；离线兼容 v4/v8，不依赖 torch。"""
 
 import argparse
 from array import array
 import csv
 import json
+import struct
+from collections import deque
 from pathlib import Path
 import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
+LEGACY_PROTOCOL_VERSION = 8
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -39,7 +42,22 @@ TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 V4_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
-TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+V8_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+# v9：SDK DeviceView ABI 2，五个分段保留原每类 8192 个区间的最坏容量。
+RECORDS_PER_SEGMENT = 65536
+MAX_MARKERS_PER_LANE = 2 * (len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER)
+SEGMENTS_PER_LANE = (MAX_MARKERS_PER_LANE + RECORDS_PER_SEGMENT - 1) // RECORDS_PER_SEGMENT
+LOGICAL_STREAM_COUNT = N_CORE_COUNT * SEGMENTS_PER_LANE
+TIMESTAMPS_OFFSET = 128 // 8
+EVENT_IDS_OFFSET = TIMESTAMPS_OFFSET + LOGICAL_STREAM_COUNT * RECORDS_PER_SEGMENT
+COUNTS_OFFSET = EVENT_IDS_OFFSET + LOGICAL_STREAM_COUNT * RECORDS_PER_SEGMENT // 2
+DROPPED_OFFSET = COUNTS_OFFSET + LOGICAL_STREAM_COUNT * 8
+STATES_OFFSET = DROPPED_OFFSET + LOGICAL_STREAM_COUNT * 8
+FAMILY_COUNTS_OFFSET = STATES_OFFSET + LOGICAL_STREAM_COUNT * 8
+TAGS_OFFSET = FAMILY_COUNTS_OFFSET + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
+RECORDER_WORK_TAG_BASE = TAGS_OFFSET + N_CORE_COUNT * TAGS_PER_CORE
+TOTAL_BUFFER_SIZE = RECORDER_WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
@@ -54,7 +72,22 @@ ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
 def allocate_timer(device):
     import torch
 
-    return torch.zeros(TOTAL_BUFFER_SIZE, dtype=torch.int64, device=device)
+    timer = torch.zeros(TOTAL_BUFFER_SIZE, dtype=torch.int64, device=device)
+    base = timer.data_ptr()
+    descriptor = struct.pack('<8I7Q', 2, 88, 1, LOGICAL_STREAM_COUNT,
+                             RECORDS_PER_SEGMENT, RECORDS_PER_SEGMENT, 16, 0,
+                             *(base + offset * 8 for offset in
+                               (TIMESTAMPS_OFFSET, EVENT_IDS_OFFSET, COUNTS_OFFSET, DROPPED_OFFSET, STATES_OFFSET)),
+                             0, 1)
+    header = torch.tensor(list(descriptor), dtype=torch.uint8, device=device)
+    timer.view(torch.uint8)[:len(descriptor)].copy_(header)
+    return timer
+
+
+def reset_timer(timer):
+    """每次 launch 前只清计数、状态和标签，保留绑定本 tensor 的描述符。"""
+    timer[COUNTS_OFFSET:].zero_()
+
 
 
 def category(family):
@@ -91,11 +124,11 @@ def _work_tag(raw, core, family, index):
     return args
 
 
-def _decode(raw, rank):
-    if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
-        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
+def _decode_native(raw, rank):
+    if len(raw) not in (V4_BUFFER_SIZE, V8_BUFFER_SIZE):
+        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {V8_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else LEGACY_PROTOCOL_VERSION
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -157,6 +190,86 @@ def _decode(raw, rank):
             for index in range(count):
                 record(family, index, offset + index)
     return protocol, events
+
+
+def _u32(raw, word):
+    return (int(raw[word // 2]) >> (32 * (word % 2))) & 0xffffffff
+
+
+def _decode_recorder(raw, rank):
+    if len(raw) != TOTAL_BUFFER_SIZE:
+        raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v9')
+    header = tuple(_u32(raw, i) for i in range(8))
+    if header != (2, 88, 1, LOGICAL_STREAM_COUNT, RECORDS_PER_SEGMENT, RECORDS_PER_SEGMENT, 16, 0):
+        raise ValueError(f'rank {rank}: invalid TileXR DeviceView header {header}')
+    # 将 SDK 事件流恢复为原区间索引，复用 v8 的 lane、时间范围和标签校验。
+    values = {}
+    for lane in range(N_CORE_COUNT):
+        base = lane * COUNTERS_PER_CORE
+        values[base + VERSION_OFFSET] = LEGACY_PROTOCOL_VERSION
+        pending = [deque() for _ in range(len(FIXED_NAMES) + len(DYNAMIC_NAMES))]
+        started = [0] * len(pending)
+        stopped = False
+        previous = None
+        for segment in range(SEGMENTS_PER_LANE):
+            stream = lane * SEGMENTS_PER_LANE + segment
+            state = _u32(raw, STATES_OFFSET * 2 + stream * 16)
+            count = _u32(raw, COUNTS_OFFSET * 2 + stream * 16)
+            dropped = _u32(raw, DROPPED_OFFSET * 2 + stream * 16)
+            if state == 0 and count == dropped == 0:
+                stopped = True
+                continue
+            if stopped or state != 2 or dropped or not 0 < count <= RECORDS_PER_SEGMENT:
+                raise ValueError(f'rank {rank} lane {lane}: incomplete/truncated Recorder segment {segment}')
+            if count < RECORDS_PER_SEGMENT:
+                stopped = True
+            for slot in range(count):
+                pos = stream * RECORDS_PER_SEGMENT + slot
+                cycle = int(raw[TIMESTAMPS_OFFSET + pos])
+                event = _u32(raw, EVENT_IDS_OFFSET * 2 + pos)
+                if not 1 <= event <= 2 * len(pending) or (previous is not None and cycle < previous):
+                    raise ValueError(f'rank {rank} lane {lane}: invalid Recorder event {event}')
+                previous = cycle
+                family, end = divmod(event - 1, 2)
+                if not end:
+                    index = started[family]
+                    if (family < len(FIXED_NAMES) and index) or index >= MAX_DYNAMIC_ITER:
+                        raise ValueError(f'rank {rank} lane {lane}: duplicate/overflow Recorder event {event}')
+                    started[family] += 1
+                    pending[family].append((index, cycle))
+                else:
+                    if not pending[family]:
+                        raise ValueError(f'rank {rank} lane {lane}: unpaired Recorder event {event}')
+                    index, start = pending[family].popleft()
+                    interval = family if family < len(FIXED_NAMES) else (
+                        len(FIXED_NAMES) + (family - len(FIXED_NAMES)) * MAX_DYNAMIC_ITER + index)
+                    values[base + interval * 2] = start
+                    values[base + interval * 2 + 1] = cycle
+        if any(pending):
+            raise ValueError(f'rank {rank} lane {lane}: unpaired Recorder start')
+        for family, name in enumerate(DYNAMIC_NAMES):
+            declared = int(raw[FAMILY_COUNTS_OFFSET + lane * DYNAMIC_ITER_PER_CORE + family])
+            if declared != started[len(FIXED_NAMES) + family]:
+                raise ValueError(f'rank {rank} lane {lane}: {name} count mismatch or truncated Recorder trace')
+
+    class NativeView:
+        def __len__(self):
+            return V8_BUFFER_SIZE
+
+        def __getitem__(self, index):
+            if N_TIMING_COUNTER <= index < N_TIMING_COUNT_END:
+                return raw[FAMILY_COUNTS_OFFSET + index - N_TIMING_COUNTER]
+            if N_TIMING_COUNT_END <= index < WORK_TAG_BASE:
+                return raw[TAGS_OFFSET + index - N_TIMING_COUNT_END]
+            if WORK_TAG_BASE <= index < V8_BUFFER_SIZE:
+                return raw[RECORDER_WORK_TAG_BASE + index - WORK_TAG_BASE]
+            return values.get(index, 0)
+
+    return TIMER_PROTOCOL_VERSION, _decode_native(NativeView(), rank)[1]
+
+
+def _decode(raw, rank):
+    return _decode_recorder(raw, rank) if len(raw) == TOTAL_BUFFER_SIZE else _decode_native(raw, rank)
 
 
 def decode(raw, rank=0):
@@ -227,6 +340,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
         json.dump(dict(timer_protocol=protocol, cycles_per_us=CYCLES_PER_US,
                        raw_event_count=len(events), visible_event_count=visible,
                        origin_cycle=origin, clock_alignment=clock_alignment,
+                       recorder='TileXR RecordMarker + DirectWriter' if protocol == 9 else None,
                        kernel_span_us=(max(event[6] for event in events if event[3] == 'KERNEL_TIMING') -
                                        min(event[5] for event in events if event[3] == 'KERNEL_TIMING')) / CYCLES_PER_US,
                        envelopes='Thread markers carry the full interval in args.duration_us',
@@ -248,8 +362,8 @@ def main():
     parser.add_argument('--rank', default=0, type=int)
     args = parser.parse_args()
     size = args.raw.stat().st_size
-    if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+    if size not in (V4_BUFFER_SIZE * 8, V8_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
+        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

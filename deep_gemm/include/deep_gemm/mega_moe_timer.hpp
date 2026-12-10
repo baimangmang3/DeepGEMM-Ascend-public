@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 8;
+// v9：TileXR RecordMarker 事件流，保留 v8 的全部事件和 M/N、路由、完成标签。
+constexpr int TIMER_PROTOCOL_VERSION = 9;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -38,17 +38,23 @@ enum DynamicTimingType {
 // counts on overflow so the host rejects partial traces (e.g. skewed routing).
 constexpr int MAX_DYNAMIC_ITER = 8192;
 constexpr int N_CORE_COUNT = 96;
-constexpr int COUNTERS_PER_CORE =
-    ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
-constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
 constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
-constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
+constexpr int RECORDS_PER_SEGMENT = 65536;
+constexpr int MAX_MARKERS_PER_LANE = 2 * (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER);
+constexpr int SEGMENTS_PER_LANE = (MAX_MARKERS_PER_LANE + RECORDS_PER_SEGMENT - 1) / RECORDS_PER_SEGMENT;
+constexpr int LOGICAL_STREAM_COUNT = N_CORE_COUNT * SEGMENTS_PER_LANE;
+// 以下偏移均以 int64 元素计；SDK 的状态 stride 仍以 uint32 元素计。
+constexpr int TIMESTAMPS_OFFSET = 128 / 8;
+constexpr int EVENT_IDS_OFFSET = TIMESTAMPS_OFFSET + LOGICAL_STREAM_COUNT * RECORDS_PER_SEGMENT;
+constexpr int COUNTS_OFFSET = EVENT_IDS_OFFSET + LOGICAL_STREAM_COUNT * RECORDS_PER_SEGMENT / 2;
+constexpr int DROPPED_OFFSET = COUNTS_OFFSET + LOGICAL_STREAM_COUNT * 8;
+constexpr int STATES_OFFSET = DROPPED_OFFSET + LOGICAL_STREAM_COUNT * 8;
+constexpr int FAMILY_COUNTS_OFFSET = STATES_OFFSET + LOGICAL_STREAM_COUNT * 8;
+constexpr int N_TIMING_COUNT_END = FAMILY_COUNTS_OFFSET + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;
 constexpr int TAGS_PER_CORE = TAG_FAMILY_COUNT * MAX_TAGGED_ITER;
 constexpr int WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int WORK_TAGS_PER_CORE = 4 * MAX_DYNAMIC_ITER;
 constexpr int TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
-constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
-static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
 }

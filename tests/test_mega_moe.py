@@ -13,7 +13,7 @@ import torch.multiprocessing
 
 import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.timer import allocate_timer, reset_timer, export_trace
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
@@ -195,7 +195,7 @@ class MegaMoECase:
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
                                       low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
         if timer is not None:
-            timer.zero_()
+            reset_timer(timer)
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
