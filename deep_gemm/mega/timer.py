@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -39,7 +39,8 @@ TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 V4_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
-TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+V8_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+TOTAL_BUFFER_SIZE = V8_BUFFER_SIZE + (N_CORE_COUNT // 3) * 2 * MAX_DYNAMIC_ITER
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
@@ -71,8 +72,10 @@ def category(family):
     return 'scalar_envelope'
 
 
-def _work_tag(raw, core, family, index):
+def _work_tag(raw, core, family, index, lane_idx):
     pos = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE + WORK_FAMILIES.index(family) * MAX_DYNAMIC_ITER + index
+    if lane_idx == 1:
+        pos = V8_BUFFER_SIZE + (core * 2 + WORK_FAMILIES.index(family) - 1) * MAX_DYNAMIC_ITER + index
     tag = int(raw[pos])
     block, n = tag & 0xffffff, (tag >> 24) & 0xffff
     rows, phase, pairs = (tag >> 40) & 0x3ff, (tag >> 50) & 3, (tag >> 52) & 15
@@ -92,10 +95,10 @@ def _work_tag(raw, core, family, index):
 
 
 def _decode(raw, rank):
-    if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
+    if len(raw) not in (V4_BUFFER_SIZE, V8_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8, TOTAL_BUFFER_SIZE: TIMER_PROTOCOL_VERSION}[len(raw)]
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -117,7 +120,11 @@ def _decode(raw, rank):
                 return
             if not first <= start <= end <= last:
                 raise ValueError(f'rank {rank} lane {lane}: invalid {family}[{index}] range {start}, {end}')
-            if family.startswith('AIC_'):
+            if protocol == TIMER_PROTOCOL_VERSION and lane_idx == 2 and family == 'AIV_GMM1_PROLOGUE_ISSUE':
+                family = 'AIV_SHARED_INPUT_EXPAND'
+            if protocol == TIMER_PROTOCOL_VERSION and family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
+                allowed = (1, 2)
+            elif family.startswith('AIC_'):
                 allowed = (0,)
             elif family in AIV0_ONLY:
                 allowed = (1,)
@@ -132,7 +139,7 @@ def _decode(raw, rank):
             tile, rows = None, None
             args = {}
             if family in WORK_FAMILIES:
-                args = _work_tag(raw, core, family, index)
+                args = _work_tag(raw, core, family, index, lane_idx)
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
                 if family == 'AIV_DISPATCH_BLOCK':
@@ -169,6 +176,8 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
+    if family == 'AIV_SHARED_INPUT_EXPAND':
+        return 2
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
@@ -248,7 +257,7 @@ def main():
     parser.add_argument('--rank', default=0, type=int)
     args = parser.parse_args()
     size = args.raw.stat().st_size
-    if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
+    if size not in (V4_BUFFER_SIZE * 8, V8_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
         parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:

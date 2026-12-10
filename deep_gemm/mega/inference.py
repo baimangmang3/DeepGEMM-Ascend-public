@@ -12,6 +12,11 @@ BLOCK_N = _C._mega_moe_block_n
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
 
+    input_dtype selects the routed activation format before allocating storage.
+    Use torch.int8 for two packed MXFP4 E2M1 values per byte, or
+    torch.float8_e4m3fn for MXFP8. All ranks must select the same format.
+    Prepare weights from their original tensors with buffer.transform_weights().
+
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
     Each topk_idx entry is an expert in [0, num_experts) or -1 for an ignored route.
@@ -36,10 +41,15 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, union_port_ids: Sequence[int] | None = None,
+                 *, input_dtype: torch.dtype | None = None, union_port_ids: Sequence[int] | None = None,
                  union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        if input_dtype is None:
+            input_dtype = base.x.dtype if base is not None else torch.float8_e4m3fn
+        if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+            raise ValueError('Expected packed MXFP4 int8 or float8_e4m3fn activations')
+        mma_type = 'fp4xfp4' if input_dtype == torch.int8 else 'fp8xfp4'
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -55,6 +65,8 @@ class SymmBuffer:
             raise ValueError("union_sync must be 'v2', 'v3', 'v4' or 'v5'")
         sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5}[union_sync]
         if base is not None:
+            if base.x is None or base.x.dtype != input_dtype:
+                raise ValueError("A view must use the activation dtype of its base buffer")
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')
             if sync_mode and sync_mode != base._union_sync_mode:
@@ -114,6 +126,10 @@ class SymmBuffer:
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
+    def transform_weights(self, l1_weights, l2_weights):
+        """Prepare routed or shared weights for the dtype of this buffer."""
+        return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.x.dtype)
+
     def prepare_combine_urma(self, rank_hosts: list[int] | None = None) -> torch.Tensor:
         """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
 
@@ -129,10 +145,10 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
+def _transform_weight_nz(t: torch.Tensor, native_a4: bool) -> torch.Tensor:
     # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 16 if t.dtype == torch.int8 and not native_a4 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -177,7 +193,7 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu', *, input_dtype: torch.dtype = torch.float8_e4m3fn
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
@@ -196,8 +212,11 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("Unsupported MegaMoE input dtype")
+    native_a4 = input_dtype == torch.int8
+    l1_w, l2_w = _transform_weight_nz(l1_w, native_a4), _transform_weight_nz(l2_w, native_a4)
+    if l1_w.dtype == torch.int8 and not native_a4:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
@@ -246,5 +265,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, sym_buffer.x.dtype == torch.int8
     )

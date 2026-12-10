@@ -4,6 +4,16 @@
 
 namespace deep_gemm::mega_mhc {
 
+#if DEEP_GEMM_NATIVE_A4
+// MXFP4 quantization follows aclnnDynamicMxQuantV3 scaleAlg=2 with a custom dstTypeMax:
+// S = amax / 7.25 rounded up to UE8M0, P = E2M1(BF16(y) * BF16(1/S))
+constexpr float kFP4DstTypeMax = 7.25f;
+// BF16 amax below dstTypeMax * 2^-126 makes S subnormal, which the reference scale rule maps to exponent byte 0
+constexpr uint16_t kFP4SubnormalAmaxBits =
+    static_cast<uint16_t>((__builtin_bit_cast(uint32_t, kFP4DstTypeMax) - (126u << 23)) >> 16);
+constexpr uint16_t kFP4NonfiniteAmaxBits = 0x7f80;
+
+#endif
 // Reduce K-split partials in ascending split order into split 0
 template <uint32_t kNumKSplits, uint32_t kNumElements>
 __simd_vf__ inline void vf_reduce_splits(__ubuf__ float* partials) {
@@ -347,10 +357,31 @@ __simd_vf__ inline void vf_reduce_rmsnorm_scale(__ubuf__ float* ub_rms_sqr_sum,
     asc_storealign(ub_rms_sqr_sum, rms_scale, m_mask_b32);
 }
 
+#if DEEP_GEMM_NATIVE_A4
+// Pack adjacent B32 word pairs of scaled BF16 values into E2M1 bytes (first -> low nibble)
+__simd_callee__ inline void vf_pack_fp4_pairs(vector_bfloat16_t first, vector_bfloat16_t second,
+                                              __ubuf__ uint32_t* dst, vector_bool mask_b8) {
+    vector_uint8_t fp4_first, fp4_second;
+    asc_bfloat162e2m1x2_rn(reinterpret_cast<vector_fp4x2_e2m1_t&>(fp4_first), first, mask_b8,
+                           ASC_DISPERSE_FIRST_QUARTER);
+    asc_bfloat162e2m1x2_rn(reinterpret_cast<vector_fp4x2_e2m1_t&>(fp4_second), second, mask_b8,
+                           ASC_DISPERSE_SECOND_QUARTER);
+    asc_add(fp4_first, fp4_first, fp4_second, mask_b8);
+    asc_storealign_pack(dst, reinterpret_cast<vector_uint32_t&>(fp4_first), mask_b8);
+}
+
+// Normalize to BF16, then MXFP4-quantize the rounded values
+template <uint32_t BLOCK_H, uint32_t SUB_BLOCK_H, uint32_t kSFStride = 1, bool kStoreFP4 = true>
+#else
 // Normalize to BF16, then quantize the rounded values
 template <uint32_t BLOCK_H, uint32_t SUB_BLOCK_H, uint32_t kSFStride = 1, bool kStoreFP8 = true>
+#endif
 __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf__ float* ub_rms_scale,
+#if DEEP_GEMM_NATIVE_A4
+                                          __ubuf__ bfloat16_t* ub_rmsnorm_weight, __ubuf__ uint8_t* ub_y_fp4,
+#else
                                           __ubuf__ bfloat16_t* ub_rmsnorm_weight, __ubuf__ float8_e4m3_t* ub_y_fp8,
+#endif
                                           __ubuf__ uint16_t* ub_y_sf, uint16_t sf_offset = 0) {
     constexpr uint32_t VL_b16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
 
@@ -368,7 +399,11 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
     // Lane l collects H32 group l: pair = l / 8, group within pair = l % 8
     vector_int16_t lane_idx;
     vector_uint16_t quant_block_idx_in_pair, h_pair_idx, index_mask, abs_bits_mask, quant_abs_max;
+#if DEEP_GEMM_NATIVE_A4
+    if constexpr (kStoreFP4) {
+#else
     if constexpr (kStoreFP8) {
+#endif
         asc_arange(lane_idx, int16_t(0));
         asc_duplicate_scalar(index_mask, uint16_t(kNumQuantBlocksPerPair - 1), mask_b16);
         asc_and(quant_block_idx_in_pair, reinterpret_cast<vector_uint16_t&>(lane_idx), index_mask, mask_b16);
@@ -403,7 +438,11 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         }
         asc_storealign_intlv(ub_y_bf16 + h_idx, norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0], norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][1]);
 
+#if DEEP_GEMM_NATIVE_A4
+        if constexpr (kStoreFP4) {
+#else
         if constexpr (kStoreFP8) {
+#endif
             // One datablock spans H32 after pairing even and odd elements
             vector_uint16_t abs_even, abs_odd, pair_abs_max, pair_abs_max_broadcast;
             asc_and(abs_even, reinterpret_cast<vector_uint16_t&>(norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0]), abs_bits_mask, mask_b16);
@@ -417,6 +456,34 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         }
     }
 
+#if DEEP_GEMM_NATIVE_A4
+    if constexpr (kStoreFP4) {
+        // S = amax / 7.25 rounded up to UE8M0: byte = E_bf16 - 2 + (mantissa > 104).
+        // Subnormal-scale blocks (S < 2^-126) and non-finite blocks follow aclnnDynamicMxQuantV3.
+        vector_uint16_t scale_exponent, inverse_scale_bits, byte_fill;
+        vector_bool special;
+        asc_add_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                       reinterpret_cast<vector_int16_t&>(quant_abs_max), int16_t(-233), mask_b16);
+        asc_shiftright_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                              reinterpret_cast<vector_int16_t&>(scale_exponent), int16_t(7), mask_b16);
+        asc_max_scalar(reinterpret_cast<vector_int16_t&>(scale_exponent),
+                       reinterpret_cast<vector_int16_t&>(scale_exponent), int16_t(0), mask_b16);
+        asc_lt_scalar(special, quant_abs_max, kFP4SubnormalAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+        asc_select(scale_exponent, byte_fill, scale_exponent, special);
+        asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0x00ff), mask_b16);
+        asc_select(scale_exponent, byte_fill, scale_exponent, special);
+        asc_duplicate_scalar(byte_fill, uint16_t(254), mask_b16);
+        asc_sub(inverse_scale_bits, byte_fill, scale_exponent, mask_b16);
+        asc_shiftleft_scalar(inverse_scale_bits, inverse_scale_bits, uint16_t(7), mask_b16);
+        asc_eq_scalar(special, quant_abs_max, uint16_t(0), mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+        asc_select(inverse_scale_bits, byte_fill, inverse_scale_bits, special);
+        asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+        asc_duplicate_scalar(byte_fill, uint16_t(0x7f81), mask_b16);
+        asc_select(inverse_scale_bits, byte_fill, inverse_scale_bits, special);
+#else
     if constexpr (kStoreFP8) {
         // Widen dense BF16 amax lanes to two contiguous FP32 vectors
         vector_uint16_t zero;
@@ -448,6 +515,7 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
                     reinterpret_cast<vector_uint16_t&>(scale_exponents[0]), reinterpret_cast<vector_uint16_t&>(scale_exponents[1]));
         asc_deintlv(inverse_scale_bits, unused,
                     reinterpret_cast<vector_uint16_t&>(inverse_scales[0]), reinterpret_cast<vector_uint16_t&>(inverse_scales[1]));
+#endif
         // Pack two exponents per uint16 and scatter to the requested SF stride
         vector_uint8_t packed_sf;
         asc_pack_to_low(packed_sf, scale_exponent);
@@ -459,17 +527,39 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
         const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
         asc_scatter(ub_y_sf, reinterpret_cast<vector_uint16_t&>(packed_sf), reinterpret_cast<vector_uint16_t&>(sf_idx), sf_pair_mask_b16);
 
+#if DEEP_GEMM_NATIVE_A4
+        // inverse_scale_idx = h_idx/32 + lane/16 for both B32-deinterleaved halves
+#else
         // inverse_scale_idx = h_idx/32 + lane/16 for both even and odd H vectors
+#endif
         vector_uint16_t inverse_scale_base_idx;
         asc_shiftright_scalar(inverse_scale_base_idx, reinterpret_cast<vector_uint16_t&>(lane_idx), uint16_t(__builtin_ctz(kQuantBlockH / 2)), mask_b16);
+#if DEEP_GEMM_NATIVE_A4
+        // Normalized BF16 Y was stored above; make it visible to the packing reloads
+        asc_mem_bar(VST_VLD);
+#endif
 
         #pragma unroll
         for (uint32_t h_idx = 0; h_idx < BLOCK_H; h_idx += 2 * SUB_BLOCK_H) {
+#if DEEP_GEMM_NATIVE_A4
+            vector_bfloat16_t inverse_scale, scaled_y[2];
+#else
             vector_bfloat16_t inverse_scale;
+#endif
             vector_uint16_t inverse_scale_idx;
             asc_add_scalar(inverse_scale_idx, inverse_scale_base_idx, uint16_t(h_idx / kQuantBlockH), mask_b16);
             asc_gather(inverse_scale, reinterpret_cast<vector_bfloat16_t&>(inverse_scale_bits), inverse_scale_idx);
 
+#if DEEP_GEMM_NATIVE_A4
+            // FP4 packs two E2M1 values per byte, so adjacent H pairs come from B32 word deinterleaving
+            asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(scaled_y[0]), reinterpret_cast<vector_uint32_t&>(scaled_y[1]),
+                                  reinterpret_cast<__ubuf__ uint32_t*>(ub_y_bf16 + h_idx));
+            asc_mul(scaled_y[0], scaled_y[0], inverse_scale, mask_b16);
+            asc_mul(scaled_y[1], scaled_y[1], inverse_scale, mask_b16);
+
+            vf_pack_fp4_pairs(scaled_y[0], scaled_y[1],
+                              reinterpret_cast<__ubuf__ uint32_t*>(ub_y_fp4 + h_idx / 2), mask_b8);
+#else
             vector_bfloat16_t scaled_y_even, scaled_y_odd;
             vector_float y[4];
             asc_mul(scaled_y_even, norm_y_bf16[h_idx / (2 * SUB_BLOCK_H)][0], inverse_scale, mask_b16);
@@ -489,17 +579,26 @@ __simd_vf__ inline void vf_norm_quant_row(__ubuf__ bfloat16_t* ub_y_bf16, __ubuf
             asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(fp8[2]), mask_b8);
             asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
             asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(ub_y_fp8 + h_idx), packed, mask_b8);
+#endif
         }
     }
 }
 
 template <
     uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
+#if DEEP_GEMM_NATIVE_A4
+    uint32_t kSFStride, bool kStoreFP4, uint32_t kSFRowStride,
+#else
     uint32_t kSFStride, bool kStoreFP8, uint32_t kSFRowStride,
+#endif
     bool kNormalize = true, bool kPrepareQuant = true, bool kApplyQuant = true
 >
 __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ float* scale,
+#if DEEP_GEMM_NATIVE_A4
+                                          __ubuf__ bfloat16_t* weight, __ubuf__ uint8_t* fp4,
+#else
                                           __ubuf__ bfloat16_t* weight, __ubuf__ float8_e4m3_t* fp8,
+#endif
                                           __ubuf__ uint16_t* sf, __ubuf__ uint16_t* amax) {
     constexpr uint32_t kQuantBlockH = MX_SF_DIVISOR / 2;
     constexpr uint32_t kNumGroups = 2 * SUB_BLOCK_H / kQuantBlockH;
@@ -562,7 +661,11 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                     asc_or(reinterpret_cast<vector_uint16_t&>(norm_y[parity_idx]), reinterpret_cast<vector_uint16_t&>(bf16_lo), reinterpret_cast<vector_uint16_t&>(bf16_hi), mask_b16);
                 }
                 asc_storealign_intlv(y + row_idx * BLOCK_H + h_idx, norm_y[0], norm_y[1]);
+#if DEEP_GEMM_NATIVE_A4
+                if constexpr (kStoreFP4) {
+#else
                 if constexpr (kStoreFP8) {
+#endif
                     vector_uint16_t even_abs, odd_abs, group_max;
                     asc_and(even_abs, reinterpret_cast<vector_uint16_t&>(norm_y[0]), abs_mask, mask_b16);
                     asc_and(odd_abs, reinterpret_cast<vector_uint16_t&>(norm_y[1]), abs_mask, mask_b16);
@@ -572,7 +675,11 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                 }
             }
         }
+#if DEEP_GEMM_NATIVE_A4
+        if constexpr (kStoreFP4 and (kPrepareQuant or kApplyQuant)) {
+#else
         if constexpr (kStoreFP8 and (kPrepareQuant or kApplyQuant)) {
+#endif
             vector_uint16_t inverse_bits;
             if constexpr (kPrepareQuant) {
                 vector_uint16_t quant_abs_max;
@@ -582,6 +689,27 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                 asc_add(amax_idx, amax_idx, group_idx, mask_b16);
                 uint32_t num_amax = BLOCK_M * kNumGroups;
                 asc_gather(quant_abs_max, amax_h, amax_idx, asc_update_mask_b16(num_amax));
+#if DEEP_GEMM_NATIVE_A4
+
+                // S = amax / 7.25 rounded up to UE8M0: byte = E_bf16 - 2 + (mantissa > 104).
+                // Subnormal-scale blocks (S < 2^-126) and non-finite blocks follow aclnnDynamicMxQuantV3.
+                vector_uint16_t exponent, byte_fill;
+                vector_bool special;
+                asc_add_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                               reinterpret_cast<vector_int16_t&>(quant_abs_max), int16_t(-233), mask_b16);
+                asc_shiftright_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                                      reinterpret_cast<vector_int16_t&>(exponent), int16_t(7), mask_b16);
+                asc_max_scalar(reinterpret_cast<vector_int16_t&>(exponent),
+                               reinterpret_cast<vector_int16_t&>(exponent), int16_t(0), mask_b16);
+                asc_lt_scalar(special, quant_abs_max, kFP4SubnormalAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+                asc_select(exponent, byte_fill, exponent, special);
+                asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0x00ff), mask_b16);
+                asc_select(exponent, byte_fill, exponent, special);
+                asc_duplicate_scalar(byte_fill, uint16_t(254), mask_b16);
+                asc_sub(inverse_bits, byte_fill, exponent, mask_b16);
+#else
                 constexpr uint16_t kMaxBits = __builtin_bit_cast(uint32_t, 448.0f) >> 16;
                 constexpr uint16_t kOffset = (kMaxBits >> 7) - 127;
                 constexpr uint16_t kBias = 127 - (kMaxBits & 127);
@@ -598,7 +726,16 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                 asc_shiftright_scalar(exponent, exponent, uint16_t(7), mask_b16);
                 asc_duplicate_scalar(bias, uint16_t(254), mask_b16);
                 asc_sub(inverse_bits, bias, exponent, mask_b16);
+#endif
                 asc_shiftleft_scalar(inverse_bits, inverse_bits, uint16_t(7), mask_b16);
+#if DEEP_GEMM_NATIVE_A4
+                asc_eq_scalar(special, quant_abs_max, uint16_t(0), mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0), mask_b16);
+                asc_select(inverse_bits, byte_fill, inverse_bits, special);
+                asc_ge_scalar(special, quant_abs_max, kFP4NonfiniteAmaxBits, mask_b16);
+                asc_duplicate_scalar(byte_fill, uint16_t(0x7f81), mask_b16);
+                asc_select(inverse_bits, byte_fill, inverse_bits, special);
+#endif
                 vector_uint8_t packed_sf;
                 vector_uint16_t sf_idx;
                 asc_pack_to_low(packed_sf, exponent);
@@ -616,11 +753,30 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
             if constexpr (kApplyQuant) {
                 #pragma unroll 1
                 for (uint32_t row_idx = 0; row_idx < BLOCK_M; ++ row_idx) {
+#if DEEP_GEMM_NATIVE_A4
+                    vector_bfloat16_t inverse_scale, scaled[2];
+#else
                     vector_bfloat16_t norm_y[2], inverse_scale, scaled[2];
+#endif
                     vector_uint16_t inverse_idx;
+#if DEEP_GEMM_NATIVE_A4
+                    // FP4 packs two E2M1 values per byte, so adjacent H pairs come from B32 word deinterleaving
+                    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(scaled[0]),
+                                          reinterpret_cast<vector_uint32_t&>(scaled[1]),
+                                          reinterpret_cast<__ubuf__ uint32_t*>(y + row_idx * BLOCK_H + h_idx));
+#else
                     asc_loadalign_deintlv(norm_y[0], norm_y[1], y + row_idx * BLOCK_H + h_idx);
+#endif
                     asc_add_scalar(inverse_idx, inverse_base_idx, uint16_t(row_idx * kNumGroups), mask_b16);
                     asc_gather(inverse_scale, reinterpret_cast<vector_bfloat16_t&>(inverse_bits), inverse_idx);
+#if DEEP_GEMM_NATIVE_A4
+                    asc_mul(scaled[0], scaled[0], inverse_scale, mask_b16);
+                    asc_mul(scaled[1], scaled[1], inverse_scale, mask_b16);
+
+                    vf_pack_fp4_pairs(scaled[0], scaled[1],
+                                      reinterpret_cast<__ubuf__ uint32_t*>(fp4 + (row_idx * BLOCK_H + h_idx) / 2),
+                                      mask_b8);
+#else
                     asc_mul(scaled[0], norm_y[0], inverse_scale, mask_b16);
                     asc_mul(scaled[1], norm_y[1], inverse_scale, mask_b16);
                     vector_float value[4];
@@ -638,6 +794,7 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                     asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[2]), mask_b8);
                     asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[3]), mask_b8);
                     asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(fp8 + row_idx * BLOCK_H + h_idx), packed, mask_b8);
+#endif
                 }
             }
         }

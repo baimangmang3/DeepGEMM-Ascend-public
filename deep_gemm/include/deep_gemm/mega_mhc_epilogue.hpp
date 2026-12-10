@@ -12,7 +12,11 @@ template <
     uint32_t SHAPE_H, uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
     uint32_t kNumKSplits, uint32_t kMainUBEndOffset, uint32_t kNumAIVCores,
     uint32_t kBufOffset, bool kIsSFRowMajor,
+#if DEEP_GEMM_NATIVE_A4
+    bool kStoreBF16, bool kStoreFP4, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
+#else
     bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
+#endif
 >
 struct NormQuantEpilogue {
     // Computation and task partitioning
@@ -21,10 +25,19 @@ struct NormQuantEpilogue {
     static constexpr uint32_t kNumTasksPerMBlock = kNumHBlocks;
     static constexpr uint32_t kNumStepsPerTask = BLOCK_M;
 
+#if DEEP_GEMM_NATIVE_A4
+    // Block Y and FP4 reuse the main UB region after its final stores complete
+#else
     // Block Y and FP8 reuse the main UB region after its final stores complete
+#endif
     static constexpr ub_ptr<bfloat16_t> ub_block_y{BLOCK_M, BLOCK_H};
+#if DEEP_GEMM_NATIVE_A4
+    static constexpr ub_ptr<uint8_t> ub_block_fp4{BLOCK_M, BLOCK_H / 2, ub_block_y.offset(1)};
+    static constexpr uint32_t kUBOffset = aligned(kMainUBEndOffset > ub_block_fp4.offset(1) ? kMainUBEndOffset : ub_block_fp4.offset(1), sizeof(vector_float));
+#else
     static constexpr ub_ptr<float8_e4m3_t> ub_block_fp8{BLOCK_M, BLOCK_H, ub_block_y.offset(1)};
     static constexpr uint32_t kUBOffset = aligned(kMainUBEndOffset > ub_block_fp8.offset(1) ? kMainUBEndOffset : ub_block_fp8.offset(1), sizeof(vector_float));
+#endif
 
     // Y buffers and stages
     static constexpr uint32_t kNumYBF16Stages = 4;
@@ -39,18 +52,34 @@ struct NormQuantEpilogue {
     // Quant output buffers and stages
     static constexpr uint32_t kNumSFStages = 2;
     static constexpr uint32_t kNumSFPairsPerRow = BLOCK_H / MX_SF_DIVISOR;
+#if DEEP_GEMM_NATIVE_A4
+    static constexpr uint32_t kNumYFP4Stages = kNumYBF16Stages;
+    static constexpr ub_ptr<uint8_t> ub_y_fp4{1, BLOCK_H / 2, ub_rms_sqr_sum.offset(kNumRMSSqrSumStages)};
+#else
     static constexpr uint32_t kNumYFP8Stages = kNumYBF16Stages;
     static constexpr ub_ptr<float8_e4m3_t> ub_y_fp8{1, BLOCK_H, ub_rms_sqr_sum.offset(kNumRMSSqrSumStages)};
+#endif
     static constexpr ub_ptr<uint16_t> ub_y_sf{kIsSFRowMajor ? BLOCK_M : kNumSFPairsPerRow,
+#if DEEP_GEMM_NATIVE_A4
+        aligned(kIsSFRowMajor ? kNumSFPairsPerRow : BLOCK_M, kDataBlockBytes / sizeof(uint16_t)), ub_y_fp4.offset(kNumYFP4Stages)};
+#else
         aligned(kIsSFRowMajor ? kNumSFPairsPerRow : BLOCK_M, kDataBlockBytes / sizeof(uint16_t)), ub_y_fp8.offset(kNumYFP8Stages)};
+#endif
     static constexpr uint32_t kSFStride = kIsSFRowMajor ? 1 : ub_y_sf.shape_n;
     static constexpr uint32_t kSFRowStride = kIsSFRowMajor ? ub_y_sf.shape_n : 1;
 
     // Buffer IDs and capacity constraints
+#if DEEP_GEMM_NATIVE_A4
+    // Y and FP4 share one ID through the load, compute and store sequence
+    static constexpr uint32_t kYFP4BufOffset = kBufOffset;
+    static constexpr uint32_t kYBF16BufOffset = kYFP4BufOffset;
+    static constexpr uint32_t kRMSSqrSumBufOffset = kYFP4BufOffset + kNumYFP4Stages;
+#else
     // Y and FP8 share one ID through the load, compute and store sequence
     static constexpr uint32_t kYFP8BufOffset = kBufOffset;
     static constexpr uint32_t kYBF16BufOffset = kYFP8BufOffset;
     static constexpr uint32_t kRMSSqrSumBufOffset = kYFP8BufOffset + kNumYFP8Stages;
+#endif
     static constexpr uint32_t kSFBufOffset = kRMSSqrSumBufOffset + kNumRMSSqrSumStages;
     static constexpr uint32_t kRMSNormWeightBufOffset = kSFBufOffset + kNumSFStages;
 
@@ -75,7 +104,11 @@ struct NormQuantEpilogue {
     uint32_t aiv_idx;
     gm_ptr<bfloat16_t> gm_y_bf16;
     gm_ptr<bfloat16_t> gm_rmsnorm_weight;
+#if DEEP_GEMM_NATIVE_A4
+    gm_ptr<NormArgs::fp4_t> gm_y_fp4;
+#else
     gm_ptr<float8_e4m3_t> gm_y_fp8;
+#endif
     gm_ptr<uint16_t, kIsSFRowMajor ? Major::K : Major::MN> gm_y_sf;
     gm_ptr<float> gm_rms_sqr_sum;
     float rmsnorm_eps;
@@ -89,7 +122,11 @@ struct NormQuantEpilogue {
 
     __aicore__ NormQuantEpilogue(const NormArgs& args, uint32_t shape_m, uint32_t aiv_idx, gm_ptr<float> gm_rms_sqr_sum)
         : shape_m(shape_m), aiv_idx(aiv_idx), gm_y_bf16(args.y_bf16), gm_rmsnorm_weight(args.weight),
+#if DEEP_GEMM_NATIVE_A4
+          gm_y_fp4(args.y_fp4), gm_y_sf(args.y_sf_stride, args.y_sf.addr), gm_rms_sqr_sum(gm_rms_sqr_sum),
+#else
           gm_y_fp8(args.y_fp8), gm_y_sf(args.y_sf_stride, args.y_sf.addr), gm_rms_sqr_sum(gm_rms_sqr_sum),
+#endif
           rmsnorm_eps(args.eps), rmsnorm_scale(args.scale) {}
 
     __aicore__ inline bool has_ready_steps() const {
@@ -174,7 +211,11 @@ struct NormQuantEpilogue {
         const uint32_t sub_m_idx = norm_quant_step_idx % BLOCK_M;
         const uint32_t m_idx = task_idx / kNumHBlocks * BLOCK_M + sub_m_idx;
         if (m_idx >= shape_m) {
+#if DEEP_GEMM_NATIVE_A4
+            // Match prefetch tail skipping to keep Y/FP4 stages aligned
+#else
             // Match prefetch tail skipping to keep Y/FP8 stages aligned
+#endif
             norm_quant_step_idx = (task_idx_in_core + 1) * kNumStepsPerTask;
             return;
         }
@@ -182,12 +223,20 @@ struct NormQuantEpilogue {
         // Select storage and row count once; the rest shares one compute/store sequence
         static_assert(BLOCK_M * kDataBlockBytes <= BLOCK_H * sizeof(bfloat16_t));
         const uint32_t num_rows = use_block ? BLOCK_M : 1;
+#if DEEP_GEMM_NATIVE_A4
+        const uint32_t stage_idx = use_block ? 0 : norm_quant_step_idx % kNumYFP4Stages;
+#else
         const uint32_t stage_idx = use_block ? 0 : norm_quant_step_idx % kNumYFP8Stages;
+#endif
         const uint32_t h_idx = task_idx % kNumHBlocks * BLOCK_H;
         const uint32_t rms_stage_idx = task_idx_in_core % kNumRMSSqrSumStages;
         const uint32_t sf_stage_idx = task_idx_in_core % kNumSFStages;
         const auto ub_y_bf16_ptr = use_block ? ub_block_y.ptr() : ub_y_bf16[stage_idx].ptr();
+#if DEEP_GEMM_NATIVE_A4
+        const auto ub_y_fp4_ptr = use_block ? ub_block_fp4.ptr() : ub_y_fp4[stage_idx].ptr();
+#else
         const auto ub_y_fp8_ptr = use_block ? ub_block_fp8.ptr() : ub_y_fp8[stage_idx].ptr();
+#endif
         const auto ub_rms_scale_ptr = ub_rms_sqr_sum[rms_stage_idx].ptr() + sub_m_idx;
         const uint32_t rms_sqr_sum_buf_id = kRMSSqrSumBufOffset + rms_stage_idx;
 
@@ -208,11 +257,20 @@ struct NormQuantEpilogue {
             asc_unlock(PIPE_V, rms_sqr_sum_buf_id);
         }
 
+#if DEEP_GEMM_NATIVE_A4
+        // Normalize and quantize Y; input Y and FP4 share one buffer ID
+        asc_lock(PIPE_V, kYFP4BufOffset + stage_idx);
+#else
         // Normalize and quantize Y; input Y and FP8 share one buffer ID
         asc_lock(PIPE_V, kYFP8BufOffset + stage_idx);
+#endif
         asc_lock(PIPE_V, kRMSNormWeightBufOffset);
         asc_lock(PIPE_V, rms_sqr_sum_buf_id);
+#if DEEP_GEMM_NATIVE_A4
+        kStoreFP4 ? asc_lock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+#else
         kStoreFP8 ? asc_lock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+#endif
         if (use_block) {
             // amax/inverse scales reuse row Y stage 0, protected by the outer slot-0 lock
             // The separate slot-1 ID below publishes BF16 readiness; it does not own amax
@@ -220,53 +278,114 @@ struct NormQuantEpilogue {
                 static_assert(BLOCK_H / (2 * SUB_BLOCK_H) * BLOCK_M * kDataBlockBytes <= BLOCK_H * sizeof(bfloat16_t));
                 asc_lock(PIPE_V, kBlockYBF16StoreBufId);
                 vf_norm_quant_block<
+#if DEEP_GEMM_NATIVE_A4
+                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP4, kSFRowStride,
+#else
                     BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
+#endif
                     /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
                     ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+#if DEEP_GEMM_NATIVE_A4
+                    ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#else
                     ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#endif
                 asc_unlock(PIPE_V, kBlockYBF16StoreBufId);
                 asc_lock(PIPE_MTE3, kBlockYBF16StoreBufId);
                 copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                               SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 asc_unlock(PIPE_MTE3, kBlockYBF16StoreBufId);
                 vf_norm_quant_block<
+#if DEEP_GEMM_NATIVE_A4
+                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP4, kSFRowStride,
+#else
                     BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
+#endif
                     /*kNormalize=*/false, /*kPrepareQuant=*/true, /*kApplyQuant=*/false>(
                     ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+#if DEEP_GEMM_NATIVE_A4
+                    ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#else
                     ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#endif
                 asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx);
                 store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
                 vf_norm_quant_block<
+#if DEEP_GEMM_NATIVE_A4
+                    BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP4, kSFRowStride,
+#else
                     BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride,
+#endif
                     /*kNormalize=*/false, /*kPrepareQuant=*/false, /*kApplyQuant=*/true>(
                     ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+#if DEEP_GEMM_NATIVE_A4
+                    ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#else
                     ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#endif
             } else {
+#if DEEP_GEMM_NATIVE_A4
+                vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP4, kSFRowStride>(
+#else
                 vf_norm_quant_block<BLOCK_M, BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8, kSFRowStride>(
+#endif
                     ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx,
+#if DEEP_GEMM_NATIVE_A4
+                    ub_y_fp4_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#else
                     ub_y_fp8_ptr, ub_y_sf[sf_stage_idx].ptr(), reinterpret_cast<__ubuf__ uint16_t*>(ub_y_bf16.ptr()));
+#endif
             }
         } else {
+#if DEEP_GEMM_NATIVE_A4
+            vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP4>(
+                ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp4_ptr,
+#else
             vf_norm_quant_row<BLOCK_H, SUB_BLOCK_H, kSFStride, kStoreFP8>(
                 ub_y_bf16_ptr, ub_rms_scale_ptr, ub_rmsnorm_weight.ptr() + h_idx, ub_y_fp8_ptr,
+#endif
                 ub_y_sf[sf_stage_idx].ptr(), sub_m_idx * kSFRowStride);
         }
+#if DEEP_GEMM_NATIVE_A4
+        (kStoreFP4 and not (kSplitNormQuant and use_block)) ? asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+#else
         (kStoreFP8 and not (kSplitNormQuant and use_block)) ? asc_unlock(PIPE_V, kSFBufOffset + sf_stage_idx) : void();
+#endif
         asc_unlock(PIPE_V, rms_sqr_sum_buf_id);
         asc_unlock(PIPE_V, kRMSNormWeightBufOffset);
+#if DEEP_GEMM_NATIVE_A4
+        asc_unlock(PIPE_V, kYFP4BufOffset + stage_idx);
+#else
         asc_unlock(PIPE_V, kYFP8BufOffset + stage_idx);
+#endif
 
+#if DEEP_GEMM_NATIVE_A4
+        // Store the requested BF16/FP4 outputs
+        asc_lock(PIPE_MTE3, kYFP4BufOffset + stage_idx);
+        kStoreFP4 ? copy_ub_to_gm(gm_y_fp4.index(m_idx, h_idx).template ptr<uint8_t>(), ub_y_fp4_ptr,
+                                  num_rows, BLOCK_H / 2, SHAPE_H / 2,
+                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+#else
         // Store the requested BF16/FP8 outputs
         asc_lock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
         kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).ptr(), ub_y_fp8_ptr, num_rows, BLOCK_H,
                                   SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+#endif
         (kStoreBF16 and not (kSplitNormQuant and use_block)) ? copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                                   SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
         // MTE3 FIFO also completes the early block BF16 store before slot 0 is reused
+#if DEEP_GEMM_NATIVE_A4
+        asc_unlock(PIPE_MTE3, kYFP4BufOffset + stage_idx);
+#else
         asc_unlock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
+#endif
 
         // Store accumulated SF after the block's final valid row
+#if DEEP_GEMM_NATIVE_A4
+        if (kStoreFP4 and not (kSplitNormQuant and use_block) and (sub_m_idx + num_rows == BLOCK_M or m_idx + num_rows == shape_m))
+#else
         if (kStoreFP8 and not (kSplitNormQuant and use_block) and (sub_m_idx + num_rows == BLOCK_M or m_idx + num_rows == shape_m))
+#endif
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;

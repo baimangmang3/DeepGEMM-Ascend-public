@@ -43,13 +43,26 @@ struct MixArgs {
 };
 
 struct NormArgs {
+#if DEEP_GEMM_NATIVE_A4
+    // Host storage types have the same ABI as the device BF16/FP4 types.
+    // Packed FP4 keeps two E2M1 values per byte along H; stride_outer is the packed row stride in bytes (H/2).
+#else
     // Host storage types have the same ABI as the device BF16/FP8 types
+#endif
 #ifdef __CCE__
     using bf16_t = bfloat16_t;
+#if DEEP_GEMM_NATIVE_A4
+    using fp4_t = float4_e2m1x2_t;
+#else
     using fp8_t = float8_e4m3_t;
+#endif
 #else
     using bf16_t = uint16_t;
+#if DEEP_GEMM_NATIVE_A4
+    using fp4_t = uint8_t;
+#else
     using fp8_t = uint8_t;
+#endif
 #endif
 
     uint32_t shape_m;
@@ -58,7 +71,11 @@ struct NormArgs {
     float eps;
     float scale;
     gm_ptr<bf16_t> y_bf16;
+#if DEEP_GEMM_NATIVE_A4
+    gm_ptr<fp4_t> y_fp4;
+#else
     gm_ptr<fp8_t> y_fp8;
+#endif
     // SF packs two UE8M0 scales per uint16_t; stride is the non-contiguous dimension's stride in elements
     gm_ptr<uint16_t> y_sf;
     uint32_t y_sf_stride;

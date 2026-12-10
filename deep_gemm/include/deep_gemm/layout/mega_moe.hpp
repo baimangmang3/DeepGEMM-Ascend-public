@@ -46,6 +46,7 @@ enum ProgressStage : uint32_t {
     kLinear1Ready,  // Quantized Linear2 inputs ready
     kLinear2Ready,  // BF16 expert outputs ready
     kCombineSent,   // AIV1 MTE3 stores have completed a producer prefix
+    kLinear1SecondReady,
     kNumProgressStages
 };
 
@@ -97,6 +98,7 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool native_a4 = false;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
@@ -248,9 +250,13 @@ public:
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
-            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+        uint32_t data_row_stride;
+        uint32_t sf_row_stride;
+
+        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t pack = 1):
+            data{offset, num_rows * (num_cols / pack), kNumBufferAlignmentBytes},
+            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes},
+            data_row_stride(num_cols / pack), sf_row_stride(ceil_div(num_cols, MX_SF_DIVISOR)) {}
     };
 
     Config config;
@@ -297,10 +303,12 @@ public:
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.native_a4 ? 2u : 1u},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
+
+    Buffer<fp8_t> shared_l1_expanded{next_offset, static_cast<uint64_t>(config.native_a4 && config.num_shared_experts ? config.num_max_tokens_per_rank : 0) * config.hidden, kNumBufferAlignmentBytes};
 
     struct {
         FP8Buffer l1_acts;
@@ -313,10 +321,10 @@ public:
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.native_a4 ? 2u : 1u},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.native_a4 ? 2u : 1u},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 

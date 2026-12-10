@@ -57,7 +57,7 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
                             float sinkhorn_eps, int num_sinkhorn_iters,
                             const torch::Tensor& shifted_prev_mix,
                             const torch::Tensor& rmsnorm_weight, float rmsnorm_eps, float rmsnorm_scale,
-                            const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& y_fp8,
+                            const std::optional<torch::Tensor>& y_bf16, const std::optional<torch::Tensor>& quantized,
                             const std::optional<torch::Tensor>& y_sf) {
     using namespace layout::mega_mhc;
 
@@ -77,17 +77,19 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
     DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
     // Keep early BF16/SF stores independent of the RMS workspace layout
-    const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
+    const bool split_norm_quant = y_bf16.has_value() and quantized.has_value() and mix_on_tail_aivs;
     const bool full_m_blocks = shape_m % block_m == 0;
+    const bool native_a4 = quantized && quantized->scalar_type() == torch::kInt8;
     const auto code = std::format(R"(
+#define DEEP_GEMM_NATIVE_A4 {}
 #include <deep_gemm/mega_mhc.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
-)", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
-        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+)", native_a4 ? 1 : 0, shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
+        is_sf_row_major, y_bf16.has_value(), quantized.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
         return;
@@ -118,7 +120,7 @@ static void __instantiate() {{
         .new_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(new_residual.data_ptr())},
         .eps = rmsnorm_eps, .scale = rmsnorm_scale,
         .y_bf16 = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h), y_bf16_addr},
-        .y_fp8 = gm_ptr<uint8_t>{static_cast<uint64_t>(shape_h), y_fp8.has_value() ? reinterpret_cast<uintptr_t>(y_fp8->data_ptr()) : 0},
+        .y_fp8 = gm_ptr<uint8_t>{static_cast<uint64_t>(native_a4 ? shape_h / 2 : shape_h), quantized.has_value() ? reinterpret_cast<uintptr_t>(quantized->data_ptr()) : 0},
         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major ? 0 : 1)) : 0u};
 

@@ -368,7 +368,27 @@ def test_mega_mhc(device: str = 'npu', skip_prof: bool = False) -> None:
     print()
 
 
+def test_mxfp4_routed_output():
+    """Check the packed row-major mHC output consumed by routed MegaMoE."""
+    from mxfp4_reference import pack_mxfp4
+
+    inputs, _ = make_inputs(65, 5120, 2026)
+    outputs = make_outputs(inputs, 'row')
+    outputs.pop('y_fp8')
+    outputs['y_fp4'] = torch.empty((65, 2560), dtype=torch.int8, device='npu')
+    run_mega_mhc(inputs, outputs)
+    packed, sf = pack_mxfp4(outputs['y_bf16'].cpu(), swiglu_scale_max=7.25)
+    torch.testing.assert_close(outputs['y_routed_sf'].cpu(), sf, rtol=0, atol=0)
+    actual = outputs['y_fp4'].cpu().view(torch.uint8)
+    # E2M1 has positive and negative zero. Both decode to the same value.
+    for shift in (0, 4):
+        got, want = (actual >> shift) & 15, (packed >> shift) & 15
+        torch.testing.assert_close(got.masked_fill(got == 8, 0),
+                                   want.masked_fill(want == 8, 0), rtol=0, atol=0)
+
+
 if __name__ == '__main__':
+    test_mxfp4_routed_output()
     compile_mega_mhc()
     test_mega_mhc_api_contract()
     test_mega_mhc()
