@@ -65,6 +65,20 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### MegaMoE 首块 MTE 预写
+
+在低时延分发中，`block0_mte_inbox=True` 让源卡用片上搬运引擎 MTE 提前把专家 0 所需的激活和缩放系数写到目标卡的暂存区。目标卡处理第一个专家输入块时检查当前轮次的就绪标记。命中就读本地暂存区，未命中就继续用 MTE 从源卡读取。
+
+创建 `deep_gemm.SymmBuffer` 时，所有 rank 必须一起开启该选项。调用方必须保证**每张目标卡的专家 0 每轮最多接收 256 条有效路由**，允许为 0。专家 0 为空时无需预写它的输入。该选项默认关闭，只用于 8 卡专家并行（EP8），融合算子调用须显式设置 `low_latency=True` 和 `combine_urma=False`，且不配置 POD Union。
+
+发送核在每批预写前检查对应的本地路由元数据。观察到元数据完整后，该核停止发起新的预写，已经下发的写入继续完成。退出前等待对端完成本轮预写，再允许下一轮复用暂存区。使用 `base` 创建缓冲区视图时，视图继承基缓冲区的预留设置。
+
+单机 8 卡可执行以下回归。它用相同的种子、激活、路由和权重比较默认路径与预写路径，逐卡核对 BF16 输出和专家接收计数。BS32 额外覆盖专家 0 为空的情况。加 `--bench` 可运行无打点整算子计时。
+
+```bash
+python tests/test_mega_moe_block0_mte_inbox.py --num-tokens 32 64 128 256
+```
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

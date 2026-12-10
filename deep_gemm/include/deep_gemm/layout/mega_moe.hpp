@@ -97,12 +97,20 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool block0_mte_inbox = false;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+    const uint32_t inbox_tokens_per_rank = block0_mte_inbox
+        ? (num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert) : 0;
+    const uint32_t inbox_sf_stride = aligned(num_input_sf_pairs, uint32_t{kDataBlockBytes / sizeof(int16_t)});
+
+    constexpr __aicore__ uint64_t get_inbox_row(uint32_t src_rank, uint32_t token) const {
+        return uint64_t{src_rank} * inbox_tokens_per_rank + token;
+    }
 
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
@@ -268,6 +276,16 @@ public:
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
+    // These locations and the ready stride stay fixed across views of an inbox-enabled buffer.
+    Buffer<uint64_t, kL2SectorBytes> dispatch_inbox_open{
+        next_offset, config.block0_mte_inbox ? 1u : 0u, config.block0_mte_inbox ? kL2SectorBytes : 1u};
+    Buffer<uint64_t, kL2SectorBytes> dispatch_inbox_drained{
+        next_offset, config.block0_mte_inbox ? 1u : 0u, config.block0_mte_inbox ? kL2SectorBytes : 1u};
+    Buffer<uint64_t, kL2SectorBytes> dispatch_inbox_lane_drained{
+        next_offset, config.block0_mte_inbox ? kNumAICores : 0u, config.block0_mte_inbox ? kL2SectorBytes : 1u};
+    Buffer<uint64_t> dispatch_inbox_ready{
+        next_offset, config.block0_mte_inbox ? uint64_t{config.num_ranks} * kNumFastSrcSlotsPerExpert : 0,
+        config.block0_mte_inbox ? kNumBufferAlignmentBytes : 1u};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
@@ -333,6 +351,12 @@ public:
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+
+    const uint64_t num_dispatch_inbox_rows = uint64_t{config.num_ranks} * config.inbox_tokens_per_rank;
+    Buffer<fp8_t> dispatch_inbox_data{
+        next_offset, num_dispatch_inbox_rows * config.hidden, config.block0_mte_inbox ? kNumBufferAlignmentBytes : 1u};
+    Buffer<int16_t> dispatch_inbox_sf{
+        next_offset, num_dispatch_inbox_rows * config.inbox_sf_stride, config.block0_mte_inbox ? kNumBufferAlignmentBytes : 1u};
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
