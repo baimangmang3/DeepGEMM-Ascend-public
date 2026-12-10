@@ -185,15 +185,25 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
+EP64 Flash（8 机 × 8 卡）可直接使用官方的 `SymmBuffer(...)` 和 `fp8_fp4_mega_moe(y, w1, w2, buffer, ...)` 调用。创建 root buffer 时检查一次 HCCL 本地拓扑，views 继承同一布局。首次实际使用时准备 URMA 通道，JIT dry-run 不建链。
 
-| 每卡 BS | Combine |
+每次 LL 融合 kernel 启动时，各 rank 的 AIV0 通过 UBMEM 把本地 `y.size(0)` 写给所有 rank。每个 rank 的一个 AIV1 启动 32 线程的 SIMT warp，并行读取各发送方本轮 epoch 的 BS。EP32 每线程处理一个发送方，EP64 处理两个。warp 归约取最大值后，由线程 0 发布本地决定。AIV0 同时准备 dispatch 元数据，到生成专家源行步长时才需要区分 V0/V5；AIC 可先开始 shared GMM1，在进入 routed 调度时读取决定。每个 rank 的输入和输出仍按自己的行数处理。目标为 EP64、H=5120、I=2304、384 专家、TopK=6、shared=1。
+
+| 全组最大 BS | Combine |
 | --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
-| 512、1024 | V5 Lag |
+| 32、64、128、256 | V0 URMA |
+| 512、1024 | V5 Lag（沿用 mixed M-block 的回退） |
+| 其余值，含 0、192、768 | MTE |
 
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+`DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS` 默认为 32，仅影响 V0 档位。所有 rank 可沿用官方 `low_latency=True`；未指定时，目标模型且注册容量不超过 4096 行也可自动选择。显式 `low_latency=False` 保留常规路径。`--combine-policy mte` 可强制使用 MTE 对照。
+
+验证不同 rank 的 BS、零行 rank 和连续切换时，在已有 EP64 环境的每个节点容器内运行以下命令。八个节点使用相同的 MASTER_ADDR/PORT，各自的 NODE_RANK 取 0 到 7。EP32 可在四台机器上用 WORLD_SIZE=4 运行同一校验，脚本通过已有 combine_urma=True 入口选择设备策略；EP32 普通调用仍沿用 MTE。脚本在相同输入下比较强制 MTE 和自动路径的最终输出，检查设备实际决定及远端 WRITE 数。
+
+```bash
+WORLD_SIZE=8 RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" MASTER_PORT=29630 \
+  python tests/test_mega_moe_device_policy.py --num-processes 8
+```
+
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。

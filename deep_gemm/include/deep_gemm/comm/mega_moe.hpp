@@ -52,6 +52,74 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
+constexpr uint32_t kOfferCountBits = 13, kOfferCountMask = (1u << kOfferCountBits) - 1;
+static_assert(layout::kNumFastSrcSlotsPerExpert < kOfferCountMask);
+
+// Called by AIV0 as soon as the MIX kernel enters. Each lane posts to distinct
+// peers and can immediately issue the common dispatch metadata VF.
+template <const auto& kWorkspace>
+__aicore__ inline void post_batch_offers(layout::SymBuffer sym, uint32_t tokens, uint32_t urma_min, uint64_t epoch) {
+    const auto local = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym.base));
+    constexpr uint32_t ranks = kWorkspace.config.num_ranks;
+    const uint32_t bank = (epoch & 1u) * (kL2SectorBytes / (2 * sizeof(uint64_t)));
+    const uint64_t offer = (epoch << 32) | (min(urma_min, 257u) << kOfferCountBits) | (tokens + 1u);
+    auto slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, sym.rank_idx) + bank;
+    for (uint32_t step = block_idx; step < ranks; step += kNumAICores)
+        asc_store_dev(layout::SymBuffer::map(slot, (sym.rank_idx + step) % ranks, sym.offsets), offer);
+    asc_sync_data_barrier(DSB_DDR);
+}
+
+// The single consumer warp polls, clears and reduces the active bank. A warp
+// lane owns one sender at EP32 and two at EP64. No data leaves the rank.
+template <const auto& kWorkspace>
+__simt_vf__ __aicore__ __launch_bounds__(32)
+void vf_decide_batch(__gm__ uint8_t* local, uint32_t rank_idx, uint64_t epoch) {
+    constexpr uint32_t ranks = kWorkspace.config.num_ranks;
+    static_assert(ranks == 32 || ranks == 64);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t bank = (epoch & 1u) * (kL2SectorBytes / (2 * sizeof(uint64_t)));
+    uint32_t maximum = 0, root_min = 32;
+    for (uint32_t src = tid; src < ranks; src += 32) {
+        auto slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, src) + bank;
+        auto visible = reinterpret_cast<__gm__ volatile uint64_t*>(slot);
+        uint64_t seen;
+        const uint64_t start = clock64();
+        while ((seen = *visible) == 0 || static_cast<uint32_t>(seen >> 32) != static_cast<uint32_t>(epoch)) {
+            if (clock64() - start >= 60ull * 1650000000ull) {
+                __asc_simt_vf::printf("batch offer timeout rank=%u peer=%u\n", rank_idx, src);
+                __trap();
+            }
+        }
+        const uint32_t data = static_cast<uint32_t>(seen);
+        const uint32_t count = (data & kOfferCountMask) - 1;
+        maximum = count > maximum ? count : maximum;
+        if (src == 0) root_min = data >> kOfferCountBits;
+        asc_stcg(slot, uint64_t{0});
+    }
+    maximum = asc_reduce_max(maximum);
+    asc_threadfence();
+    asc_syncthreads();
+    if (tid == 0) {
+        auto decision = kWorkspace.batch_decision.get_ptr(local);
+        asc_stcg(&decision->max_tokens, maximum);
+        // rank zero's threshold is held by lane zero of every rank.
+        const uint32_t backend = (maximum == 512 || maximum == 1024) ? uint32_t(layout::CombineBackend::kUrmaV5) :
+            ((maximum >= root_min && (maximum == 32 || maximum == 64 || maximum == 128 || maximum == 256))
+             ? uint32_t(layout::CombineBackend::kUrmaV0) : uint32_t(layout::CombineBackend::kMte));
+        asc_stcg(&decision->backend, backend);
+        asc_threadfence();
+        asc_stcg(&decision->epoch, epoch);
+        asc_threadfence();
+    }
+}
+template <const auto& kWorkspace>
+__aicore__ inline void finish_batch_decision(__gm__ uint8_t* local, uint32_t rank_idx, uint64_t epoch) {
+    asc_vf_call<vf_decide_batch<kWorkspace>>(dim3(32,1,1), local, rank_idx, epoch);
+    constexpr PipeEvent<PIPE_V, PIPE_S> ready{0};
+    notify<PIPE_V, PIPE_S>(ready);
+    wait<PIPE_V, PIPE_S>(ready);
+}
+
 template <const auto& kWorkspace>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
@@ -144,7 +212,7 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kDeferred = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -158,10 +226,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
         if (thread_idx == 0)
-            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+            ub_meta_bank[0] = asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull;
         asc_syncthreads();
     }
-    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    const uint64_t meta_bank = kLowLatency ? (ub_meta_bank[0] & 1u) : 0ull;
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -288,7 +356,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             const uint32_t nonempty = prefix != 0;
             num_src_ranks += asc_reduce_add(nonempty);
-            if constexpr ((kConfig.pod_union_phases or kConfig.pod_union_fixed_m) and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
+            if constexpr ((kDeferred or kConfig.pod_union_phases or kConfig.pod_union_fixed_m) and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
                 // EP32 的组边界在 warp 中间，独立计数前半 warp 的非空来源。
                 first_group_src_ranks = asc_reduce_add(thread_idx < kConfig.get_pod_union_group_ranks() ? nonempty : 0u);
             }
@@ -300,7 +368,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             prefix += carry;
             carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
-            if constexpr (kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
+            if constexpr (kDeferred or kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
                 constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
                 if constexpr (kGroupRanks < kNumThreadsPerWarp) {
                     first_group_tokens = asc_shfl(prefix, kGroupRanks - 1);
@@ -313,7 +381,16 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 src_m_end_ptr[src_rank_idx] = prefix;
         }
         if (thread_idx == 0) {
-            if constexpr (kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
+            bool grouped_stride = kConfig.pod_union_phases or kConfig.pod_union_fixed_m;
+            if constexpr (kDeferred) {
+                // Source counts, records and prefix sums are identical for V0 and V5.
+                // The first mode-dependent output is this expert's source-row stride.
+                const auto choice = kWorkspace.batch_decision.get_ptr(buffer);
+                DG_SIMT_WAIT_UNTIL(asc_ldcg(&choice->epoch) == ub_meta_bank[0],
+                    __asc_simt_vf::printf("batch decision timeout rank=%u core=%u\\n", rank_idx, core_idx));
+                grouped_stride = asc_ldcg(&choice->backend) == static_cast<uint32_t>(layout::CombineBackend::kUrmaV5);
+            }
+            if (grouped_stride) {
                 const bool own_first_group = rank_idx < kConfig.get_pod_union_group_ranks();
                 const uint32_t phase0_tokens = own_first_group ? first_group_tokens : carry - first_group_tokens;
                 const uint32_t phase0_sources = own_first_group ? first_group_src_ranks : num_src_ranks - first_group_src_ranks;

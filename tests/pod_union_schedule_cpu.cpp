@@ -8,6 +8,22 @@ namespace layout = deep_gemm::mega_moe::layout;
 namespace sched = deep_gemm::mega_moe::sched;
 using deep_gemm::kNumAICores;
 
+// Both device specializations consume views created by the same registered workspace.
+constexpr layout::Workspace auto_space(layout::PodUnionSync mode) {
+    return layout::Workspace{{64, 384, 1, 1024, 6, 5120, 2304, mode, true}};
+}
+constexpr auto auto_root = auto_space(layout::PodUnionSync::kAuto);
+constexpr auto auto_v0 = auto_space(layout::PodUnionSync::kOff);
+constexpr auto auto_v5 = auto_space(layout::PodUnionSync::kV5);
+static_assert(auto_root.num_aligned_bytes == auto_v0.num_aligned_bytes && auto_root.num_aligned_bytes == auto_v5.num_aligned_bytes);
+static_assert(auto_root.input.acts.data.offset == auto_v0.input.acts.data.offset && auto_v0.input.acts.data.offset == auto_v5.input.acts.data.offset);
+static_assert(auto_v0.routed.output.offset == auto_v5.routed.output.offset && auto_v0.combine_input.offset == auto_v5.combine_input.offset);
+using Backend = layout::CombineBackend;
+static_assert(layout::combine_backend(0, 32) == Backend::kMte && layout::combine_backend(192, 32) == Backend::kMte);
+static_assert(layout::combine_backend(32, 32) == Backend::kUrmaV0 && layout::combine_backend(256, 256) == Backend::kUrmaV0);
+static_assert(layout::combine_backend(128, 256) == Backend::kMte && layout::combine_backend(768, 32) == Backend::kMte);
+static_assert(layout::combine_backend(512, 2048) == Backend::kUrmaV5 && layout::combine_backend(1024, 32) == Backend::kUrmaV5);
+
 constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3};
 constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};
 constexpr layout::Workspace kWorkspace{kConfig};

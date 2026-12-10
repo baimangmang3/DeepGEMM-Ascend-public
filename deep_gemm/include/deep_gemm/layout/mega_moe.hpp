@@ -57,7 +57,23 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
 
 constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
 
-enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5};
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5, kAuto = 6};
+enum class CombineBackend : uint32_t { kMte, kUrmaV0, kUrmaV5 };
+
+constexpr __aicore__ CombineBackend combine_backend(uint32_t max_tokens, uint32_t urma_min) {
+    if (max_tokens == 512 || max_tokens == 1024)
+        return CombineBackend::kUrmaV5;
+    if (max_tokens >= urma_min && (max_tokens == 32 || max_tokens == 64 || max_tokens == 128 || max_tokens == 256))
+        return CombineBackend::kUrmaV0;
+    return CombineBackend::kMte;
+}
+
+struct BatchDecision {
+    uint64_t epoch;
+    uint32_t max_tokens;
+    uint32_t backend;
+};
+
 constexpr uint32_t kPodFixedMSchedule = 1, kPodLagSchedule = 2;
 
 // V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
@@ -98,6 +114,7 @@ struct Config {
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
 
+    bool auto_layout = false;  // Both device schedules must address the same registered GM slices.
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
 
@@ -260,6 +277,8 @@ public:
     uint64_t next_offset = 0;
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
+    Buffer<uint32_t, kL2SectorBytes> batch_offers{next_offset, config.auto_layout ? config.num_ranks : 0u};
+    Buffer<BatchDecision, kL2SectorBytes> batch_decision{next_offset, config.auto_layout ? 1u : 0u};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
     // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
@@ -271,9 +290,9 @@ public:
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
-    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, (config.pod_union_fixed_m || config.auto_layout) ? 1u : 0u};
     // 高位为流量组，低 24 位为当前连续段的结束 block。
-    Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
+    Buffer<uint32_t> pod_v4_segments{next_offset, (config.pod_union_fixed_m || config.auto_layout) ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -287,7 +306,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m or config.auto_layout) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};

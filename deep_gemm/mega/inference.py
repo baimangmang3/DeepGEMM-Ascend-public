@@ -5,6 +5,7 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
+from .pod_union_policy import AUTO_WORKSPACE, has_urma_octets
 
 BLOCK_N = _C._mega_moe_block_n
 
@@ -63,7 +64,7 @@ class SymmBuffer:
             sync_mode = base._union_sync_mode
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
-        if port_ids is None and sync_mode:
+        if port_ids is None and sync_mode not in (0, AUTO_WORKSPACE):
             raise ValueError('union_sync requires the physical port mapping in union_port_ids')
         if port_ids is not None:
             ports = port_ids[::8]
@@ -71,6 +72,11 @@ class SymmBuffer:
             if (size not in (32, 64) or len(port_ids) != size or len(set(ports)) != size // 8
                     or tuple(port for port in ports for _ in range(8)) != port_ids):
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
+        if base is None:
+            rank_idx = group.rank()
+            comm_name = group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx)
+            if port_ids is None and group.size() in (32, 64) and has_urma_octets(group, comm_name):
+                sync_mode = AUTO_WORKSPACE
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
 
@@ -78,9 +84,7 @@ class SymmBuffer:
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
         if base is None:
-            rank_idx = group.rank()
-            self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+            self.handle = _C.SymmBuffer(rank_idx, group.size(), comm_name, num_bytes)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -218,7 +222,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
-                     combine_urma: bool = False,
+                     combine_urma: bool | None = None,
                      before_launch=None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
@@ -226,6 +230,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
+    EP64 Flash LL selects Combine using the maximum active token count exchanged inside the kernel.
+    Each rank retains its local y row count. Explicit False forces MTE.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.

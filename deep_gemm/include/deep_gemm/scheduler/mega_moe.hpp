@@ -29,12 +29,12 @@ struct ExpertCursor {
 
     // Advance the expert cursor and balance its M fracs between M-blocks
     // Return valid rows and optionally write the expert-relative M start
-    __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
+    __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false, bool use_v5 = true) {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
             if (expert_visit == ~uint32_t{0})
-                phase_major = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
+                phase_major = use_v5 && asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
         }
         while (pool_block_idx >= pool_block_end) {
             const uint32_t next_visit = expert_visit + 1u;

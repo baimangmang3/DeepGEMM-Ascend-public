@@ -34,7 +34,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
                    union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
-                   union_sync == layout::PodUnionSync::kV5,
+                   union_sync == layout::PodUnionSync::kV5 or union_sync == layout::PodUnionSync::kAuto,
                    "Invalid POD Union sync mode {}", pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
                    "POD Union phases require EP32 or EP64");
@@ -49,7 +49,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, union_sync}};
+                              num_topk, hidden, intermediate_hidden, union_sync, union_sync == layout::PodUnionSync::kAuto}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -88,6 +88,11 @@ struct SymmBuffer {
         return combine_urma_rows;
     }
 
+    torch::Tensor last_batch_decision() const {
+        DJ_HOST_ASSERT(batch_decision_offset != 0, "No automatic Combine policy workspace");
+        return buffer.narrow(0, batch_decision_offset, 2 * sizeof(uint32_t)).view(torch::kInt32).clone();
+    }
+
     layout::Workspace get_workspace(layout::Config config) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
@@ -97,10 +102,13 @@ struct SymmBuffer {
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
+        if (config.auto_layout)
+            batch_decision_offset = workspace.batch_decision.offset + offsetof(layout::BatchDecision, max_tokens);
         return workspace;
     }
 
 private:
+    uint64_t batch_decision_offset = 0;
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
@@ -192,7 +200,7 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    bool combine_urma, uint32_t pod_union_sync,
+    std::optional<bool> combine_urma, uint32_t pod_union_sync,
     const std::function<void()>& before_launch
 ) {
     // Config checks
@@ -202,7 +210,7 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
-    DJ_HOST_ASSERT(pod_union_sync == 0 or low_latency.value_or(false),
+    DJ_HOST_ASSERT(pod_union_sync == 0 or pod_union_sync == static_cast<uint32_t>(layout::PodUnionSync::kAuto) or low_latency.value_or(false),
                    "POD Union 4x4 requires explicit low_latency=True (rank={})", rank_idx);
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
@@ -212,8 +220,21 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
-                   low_latency.value_or(false) and handle.combine_urma_rows.defined()),
+    // EP32 uses the same scheduler only when explicitly opting into URMA.
+    const bool policy_group = num_ranks == 64 || (num_ranks == 32 && combine_urma.value_or(false));
+    const bool shape_supported = policy_group && num_experts == static_cast<int>(6 * num_ranks) && num_topk == 6 && hidden == 5120 &&
+                                 intermediate_hidden == 2304 && num_shared_experts == 1;
+    const bool auto_urma = workspace.config.auto_layout && shape_supported && combine_urma.value_or(true) &&
+                           low_latency.value_or(num_max_tokens_per_rank <= layout::kNumFastSrcSlotsPerExpert);
+    const bool use_channels = auto_urma || combine_urma.value_or(false);
+    if (auto_urma && !runtime->get_dry_run() && !handle.combine_urma_rows.defined()) {
+        // A real forward is collective. Sharded dry compilation must never acquire channels.
+        std::vector<uint32_t> rank_hosts(num_ranks);
+        for (uint32_t rank = 0; rank < num_ranks; ++rank) rank_hosts[rank] = rank / 8;
+        handle.prepare_combine_urma(rank_hosts);
+    }
+    DJ_HOST_ASSERT(!use_channels or (layout::supports_combine_urma(num_ranks) and
+                   (auto_urma || low_latency.value_or(false)) and (handle.combine_urma_rows.defined() || (auto_urma && runtime->get_dry_run()))),
                    "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
     DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
@@ -277,20 +298,41 @@ static void fp8_fp4_mega_moe(
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
-        .low_latency = low_latency,
+        .low_latency = auto_urma ? std::optional<bool>{true} : low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
-        .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_channels = use_channels && handle.allocation->urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_rows = use_channels && handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .auto_urma = auto_urma,
         .before_launch = before_launch,
     });
 }
 
+// Layer zero describes the local physical instance. The Python registration path votes
+// once across the group before assuming eight consecutive ranks per host.
+static bool has_local_urma_octet(const std::string& group_name, uint32_t rank) {
+    HcclComm comm = nullptr;
+    DG_HCCL_CHECK(HcclCommGetHandleWithName(group_name.c_str(), &comm));
+    uint32_t *layers = nullptr, *ranks = nullptr, num_layers = 0, count = 0;
+    if (HcclRankGraphGetLayers(comm, &layers, &num_layers) != HCCL_SUCCESS || num_layers < 2 ||
+        HcclRankGraphGetRanksByLayer(comm, layers[0], &ranks, &count) != HCCL_SUCCESS || count != 8)
+        return false;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ranks[i] / 8 != rank / 8) return false;
+        mask |= 1u << (ranks[i] % 8);
+    }
+    return mask == 0xff;
+}
+
 static void register_apis(py::module_& m) {
+    m.def("_mega_moe_has_local_urma_octet", &has_local_urma_octet);
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("_combine_urma_rows", &SymmBuffer::combine_urma_rows)
+        .def("_last_batch_decision", &SymmBuffer::last_batch_decision)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
@@ -335,7 +377,7 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
+          py::arg("timer") = py::none(), py::arg("combine_urma") = py::none(), py::arg("pod_union_sync") = 0,
           py::arg("before_launch") = nullptr);
 }
 
