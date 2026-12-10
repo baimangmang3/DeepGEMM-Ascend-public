@@ -1,6 +1,6 @@
 # 推理模型适配 MegaMoE：EP64 decode 固定使用 URMA V0
 
-本指南对应 `develop/pr36-a4w4-urma-v0`，基于 `develop/main@501ed15` 合入 [PR #36（c70825b）](https://github.com/baimangmang3/DeepGEMM-Ascend-public/pull/36)。DeepSeek V4.1 Flash 的 EP64 低延迟 decode 在模型侧固定使用 URMA V0。每卡 BS 32、64、128、256、512、1024 均使用同一个普通布局的 base 和同一组已准备好的 URMA 通道。Prefill 和其他模型路径沿用各自的调用配置。
+本指南对应 `develop/pr36-a4w4-urma-v0`，基于 `develop/main@501ed15` 合入 [PR #36（c70825b）](https://github.com/baimangmang3/DeepGEMM-Ascend-public/pull/36)。DeepSeek V4.1 Flash 的 EP64 低延迟 decode 在模型侧固定使用 URMA V0。所有受支持的每卡 BS 都使用普通布局的 base 和预先准备的 V0 通道。BS 按实际传入算子的 token 行数计算；小桶（如 1、8、16）、常用桶（32 至 1024）及非标准行数（如 192、768）均执行相同配置。Prefill 和其他模型路径沿用各自的调用配置。
 
 ## 1. 安装到模型 worker 的 Python 环境
 
@@ -37,7 +37,7 @@ base.prepare_combine_urma(rank_hosts)
 
 `capacity` 覆盖模型要捕获的最大 decode 桶。每个独立 base 都要在图捕获前由全组集体建链一次。各层或各桶若创建 view，应通过 `base=base` 继承这块普通布局。V0 建链使用的 `rank_hosts` 是主机映射；把它填入 `union_port_ids` 会改变布局。
 
-## 3. 准备 A4W4 权重和MXFP4、MXFP8 两路输入
+## 3. 准备 A4W4 权重和 MXFP4、MXFP8 两路输入
 
 模型加载时，从原始权重及其 scale 调用 `buf.transform_weights(...)`。这里 `buf` 为上述 base 或由它创建的 view。路由专家使用 MXFP4 激活和 FP4 权重，共享专家使用 MXFP8 激活和 FP8 权重。
 
@@ -47,7 +47,7 @@ w1, w2 = buf.transform_weights(raw_w1, raw_w2)
 shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
 ```
 
-每个 decode 步先让 mHC 将两种激活及各自的 scale 写入同一个 buffer，再写入 Gate 结果。前向显式传入 `x_A4` 选择路由 A4W4，并传入 `low_latency=True, combine_urma=True` 使用已建好的 V0 通道。所有 rank 使用相同的通信设置，BS 512 和 1024 也执行这段代码。
+每个 decode 步先让 mHC 将两种激活及各自的 scale 写入同一个 buffer，再写入 Gate 结果。前向显式传入 `x_A4` 选择路由 A4W4，并传入 `low_latency=True, combine_urma=True` 使用已建好的 V0 通道。所有 rank 在 eager 和图捕获时均使用这段调用。所有桶共用同一选路规则，包括 BS 512、1024 以及填充后的输入。
 
 ```python
 quant = buf.mhc_outputs(tokens, use_a4=True)
