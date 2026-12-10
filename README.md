@@ -189,11 +189,13 @@ EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择
 
 | 每卡 BS | Combine |
 | --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
-| 512、1024 | V5 Lag |
+| 32、64 | V0 URMA，逐行发送 |
+| 128、256、512 | V0 URMA，最多四行合包 |
+| 1024 | V5 Lag，逐行发送 |
 
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+显式使用低延迟 URMA 时，合包按实际每卡 BS 判断，128 到 512 含两端。跨机 WRITE 最多合并同一专家、目的 rank、M-block 和 pass 内的四行连续 BF16 结果。BS128–256 每个 WQE 提交一次 doorbell，BS257–512 每两个提交一次，尾批在完成边界提交。其他 BS 使用逐行发送和原门铃策略。
+
+一键测的其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
