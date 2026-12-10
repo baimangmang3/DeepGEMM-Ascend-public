@@ -83,9 +83,9 @@ struct SymmBuffer {
         const c10::DeviceGuard guard(buffer.device());
         allocation->init_urma(kNumAICores, rank_hosts);
         if (!combine_urma_rows.defined()) {
-            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
+            combine_urma_rows = torch::empty({2 * kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
-        return combine_urma_rows;
+        return combine_urma_rows.narrow(0, 0, kNumAICores);
     }
 
     layout::Workspace get_workspace(layout::Config config) {
@@ -149,6 +149,8 @@ static auto get_symm_buffer_size_for_mega_moe(
         slice_buffer(buffer, workspace.combine_input.offset,
             {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
             torch::kInt8).fill_(-1);
+        slice_buffer(buffer, workspace.mx_ready.offset,
+            {static_cast<int64_t>(workspace.mx_ready_index(2, 0) * sizeof(uint64_t))}, torch::kInt8).zero_();
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
@@ -291,9 +293,15 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("_mx_urma_stats", &SymmBuffer::combine_urma_rows)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    m.def("_mx_trace_layout", [](SymmBuffer& handle, uint32_t ranks, uint32_t experts, uint32_t cap, uint32_t topk,
+                                 uint32_t hidden, uint32_t inter, uint32_t shared, uint32_t pod) {
+        auto w = handle.get_workspace(get_workspace(ranks, experts, cap, topk, hidden, inter, shared, pod).config);
+        return std::make_tuple(w.combine_input.offset, w.combine_bank_elems, w.retired.offset, w.mx_ready.offset);
+    });
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {

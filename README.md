@@ -199,6 +199,49 @@ V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实�
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 
+### LL MXFP8 Combine
+
+基于已合入 PR #19 的主线，保留单 token 回传、双 bank、Jetty 缓存和批量 doorbell。启用 `DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1` 后，H=5120 时每条 routed 行含 5120 B E4M3 data 和 160 B E8M0 scale。shared 行始终为 BF16。
+
+| 模式 | 跨机 URMA 数据 WRITE | 跨机 MTE 数据 | 同机行及纯 MTE 模式 |
+| --- | ---: | ---: | --- |
+| `DG_LL_MXFP8_SPLIT_URMA=0`（显式关闭分流） | 5280 B | 0 | MTE 一次写 5280 B |
+| `DG_LL_MXFP8_SPLIT_URMA=1`（H=5120 默认） | 4096 B | 1184 B | 同上 |
+
+不指定精度时通用 API 仍使用 BF16。选择 MXFP8 后，H=5120 的远端 URMA 默认分流；其他 H 未设置开关时沿用整行 WRITE。纯 MTE 路径不变。显式覆盖传输开关时须在所有 rank 一致设置。在远端一行的两个相邻区间落位：URMA 负责前 4096 个数据字节，MTE 从偏移 4096 处写余下 1024 B data 和 160 B scale。Reduce 按原 Top-K 映射读取已经连续的行，在 UB 内反量化并累加，无单独 GM 重排。上述数字均为指令请求的有效载荷，物理包数、协议头和链路流量需要用硬件计数器测量。
+
+#19 的 BF16 哨兵是提前写入接收槽的 `0xFFFF`，会被收到的 BF16 数据覆盖，不是行内新增的网络字段。MXFP8 不以 payload 的位型判断是否到齐。两组 MXFP8 使用相同的独立就绪控制：每个 (bank, token, topk) 槽有一份 64 位 epoch，按 32 B 间隔布置供二维探测。AIV1 记录尚未发布的目的行，在相关 CQ 退休且本核 MTE3 完成后发布 epoch。每核最多暂存 128 个行号，满时需提交并完成该批。收端先核对本轮 epoch 才允许加载，避免把旧 bank 或只到了一半的行送给 Reduce。此设计增加行号记录、就绪通知和可能的批次等待；BF16 继续走 #19 原始哨兵和推测读取路径。两组 MXFP8 的有效载荷统计都不含这些控制流量。
+
+H=5120 的优化发送器默认使用 staged 量化，第二遍每次预取四组各 256 通道的 BF16 输入和对应的倒数，复用原来的 256 B scale scratch。可用 `DG_LL_COMBINE_UNROLL_QUANT=0` 对照原 staged 指令顺序，或用 `DG_LL_COMBINE_STAGED_QUANT=0` 对照 grouped 量化。
+
+EP16/32/64 的 BS256 和 BS1024 在 H=5120、TopK=6、shared=1、BF16 输出、无 RMSNorm 的 staged 分流路径上默认提前发布已完成行的 epoch。BS256 借用已有 doorbell，BS1024 累计至少 16 行后可主动提交。发送核在后续 Combine 工作中查询 CQ，确认一批的 URMA 和 MTE 都已完成后，即可发布这批行的 epoch。目的地址表占用已有 UB 空隙中的 1 KiB。将 `DG_LL_COMBINE_EARLY_EPOCH=0 DG_LL_COMBINE_UB_JOURNAL=0` 同时传给启动脚本可对照原协议。对照整个改动时再加 `DG_LL_COMBINE_UNROLL_QUANT=0`，比较两份 `--quant-ab` 报告的 staged 列。
+
+上述默认 epoch 路径使用两组 UB 尾部缓冲区。每个 AIV1 准备好本批 4096 B 本地数据和 WQE 后敲 doorbell，再用 MTE3 把各行的 1184 B 尾部写到 peer。下一批可复用另一组缓冲区。每条远端 routed 行对应一个 WRITE，Reduce 在两路传输都完成、收到本轮 epoch 后读取。
+
+从 node0 宿主机的共享仓库根目录运行下面的命令，可以对照同一分流路径的三种设置。三组均使用 MXFP8 staged 量化，每组 30 轮，按每轮最慢 rank 的 kernel 耗时报告 P50/P95 和相对 0 的差值。
+
+```bash
+SKIP_BUILD=0 ENABLE_TIMER=0 BS_LIST="256 1024" bash run_ep64_fp8_combine.sh --tail-ab
+```
+
+| DG_LL_MXFP8_TAIL_BATCH | 含义 |
+| --- | --- |
+| 0 | 665637b 的发送策略，peer 尾部在 doorbell 前下发 |
+| 4 | 每核最多 4 个远端 WRITE 一批，doorbell 后发送尾部 |
+| 8（默认） | 每核最多 8 个远端 WRITE 一批，doorbell 后发送尾部 |
+
+脚本默认 balanced 路由，可通过 ROUTING=uniform 或 ROUTING=skew 覆盖；本分支的扩展编译过一次后可用 SKIP_BUILD=1。通用 API 仍需显式选择 MXFP8。双缓冲策略在前述 BS256/1024 的优化分流路径且提前发布 epoch 与 UB 地址表均开启时生效。
+
+在 node0 宿主机的共享 checkout 运行：
+
+```bash
+SKIP_BUILD=0 ENABLE_TIMER=0 BS_LIST="256 1024" bash run_ep64_fp8_combine.sh --transport-ab
+```
+
+固定 staged 量化，按“纯 URMA、分流、分流、纯 URMA”顺序运行，使用四个连续端口。先用相同输入逐字节比较纯 MTE、纯 URMA 和分流的 data、scale、输出、接收行尾部保护区及路由 epoch；核对每核实际 WRITE 数和设备特化的 WRITE 字节数。报告按每轮 64 rank 最大 kernel 耗时，在各模式 60 个无 timer 样本上给出 P50/P95、分流减纯 URMA 的差值，以及正反次序各自的差值。所有性能数字都需同机实测。若需要基于同一输入对照 grouped/staged，仍用 `--quant-ab`，它沿用默认分流，可显式设 `DG_LL_MXFP8_SPLIT_URMA=0` 对照纯 URMA。日志中的 `measured MXFP8: URMA=4096 B MTE_tail=1184 B` 表示计时轮的设备 WRITE 宽度已核实。已有本版本扩展时可设 `SKIP_BUILD=1`。
+
+Timer v11 为每个活跃核的 Dispatch、SwiGLU、Combine 各画一条跨度和实际下发点。设备打点不新增 CQ 轮询、doorbell 或流水同步。设置 `ENABLE_TIMER=1` 时，根目录脚本对相同输入分别采集关闭和打开 timer 的 30 轮融合 kernel PMU 耗时，报告逐轮取 64 rank 最大值后的 P50/P95 及两者差值。v11 按当前轮次的计数及固定事件掩码解码，重复采样不再逐轮清零整块 timer buffer。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
@@ -216,14 +259,14 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 已安装 `/opt/deepgemm-ep64` 的容器可从任意 checkout 运行一键脚本。入口复用容器部署的运行锁、空闲卡预检、worker 环境和 SSH 包装器。源码取自当前 checkout，快照使用部署的运行缓存。未安装该容器部署时，入口使用常规的 SSH 启动方式。`config.json` 记录源码目录和运行缓存目录，`code_sync.json` 记录实际分发的提交。
 
 - `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
-- `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后清零计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
+- `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后复用计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-当前采集使用 timer v8，支持离线解码 v4 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v11，支持离线解码 v3 至 v10 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
@@ -259,13 +302,13 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 225 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+v11 允许在同一 stream 中顺序复用 buffer；前一轮需要保留时先导出，跨 stream 不要并发复用。单 rank 的设备 buffer 约 246 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
 
 `*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。v4 归档里的 ISSUE 仍按原始下发时间显示。
 
 #### 区域 X：真实 Flash EP64
 
-只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v8 timer JSON：
+只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v11 timer JSON：
 用 [区域 X 候选运行手册](tests/dispatch_pair_ep64_x.md)。下面的 OFF/ON 命令保留给独立 timer 开销实验。
 
 按原来的共享盘 runbook 构建、校验并分发候选 wheel。继续用同一批 8 台节点、同一个 CANN/驱动与 host 兼容补丁；
@@ -294,17 +337,23 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 要验双行分支，可用单机 EP8 的上面命令先采 BS1024，再在 EP64 上把 `--routing balanced` 换成 `--routing skew`
 单独采一组 BS1024，并跑同路由的原版对照。只有 trace 确认 `dispatch_rows=2` 才算实机覆盖了分支。
 
-#### Timer v8 泳道和完成边界
+#### Timer v11 泳道和时间戳
 
-每个物理核组按 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 顺序显示。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
+每个 rank 使用一个 PID。同一物理核的 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 连续排列，轨道名前缀为 `group_00_`、`group_01_` 等。历史 v9 流水含本地 payload 事件时，每组会在 Combine 后增加第六行 `AIV_1_Local_Payload`。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
 
-| AIV1 泳道 | 一条区间的范围 |
-| --- | --- |
-| Dispatch | 本核在一个 M-block 中首次实际下发 MTE2 到最后一次 MTE3 完成，包含适用的进度发布。记录实际行数和双行搬运次数。 |
-| SwiGLU | 一个 GMM1 输出 tile 的首次权重搬运下发（共享专家为首次 VF 下发）到最后一段激活与 scale 写回完成。两段 128 行合为一条，尾块按实际行数记录。 |
-| Combine | 一个 M-block 的首个有效发送任务到最后一笔 MTE3 完成。涉及 URMA 时，本核还要提交余下的 WRITE 并等到 CQ 确认。 |
+已有 v10 JSON 可以直接转换成横条视图，保留时钟对齐和原来的点。Dispatch 和 SwiGLU 只能用已有 block/tile 的首个下发作点。查看更细的 v11 下发点需要重新采集。旧版逐核折叠的 JSON 也可以用同一命令展开。在仓库根目录执行以下命令，然后将输出目录中的同名 JSON 拖入 Insight。
 
-按 `m_block` 或 `routed_tile` 对齐同一 rank 的 Dispatch 和 routed GMM1。SwiGLU 另带 `n_block`，共享专家单独命名。混合 M-block 的不同 pass 分开记录 `pass_id`；没有工作行的核跳过该区间。跨度可能包含其间交错执行的任务。开启 timer 会在工作单元末尾等待完成，URMA 的跨块批量提交节奏也会改变。性能测量请用 `--timer 0`。
+```bash
+python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.json --out-dir ./insight_flat
+```
+
+| AIV1 泳道 | 每核一条横条的起止 | 条上的点 |
+| --- | --- | --- |
+| Dispatch | 首个非空 M-block 开始下发，到最后一个非空 M-block 下发结束 | 每次数据和 scale 的拉取记一个点，双行搬运也是一个点。 |
+| SwiGLU | 第一个 routed/shared tile 开始处理，到最后一个 tile 写回指令下发结束 | 每个实际调用的 SwiGLU 向量阶段一个点。 |
+| Combine | 第一条远端 WRITE 入队或第一笔同机 MTE 下发，到涉及的传输均被原流程观察到完成 | 每个单 token WRITE 入队、每次非空 doorbell 提交、每笔同机 MTE 下发均有点，DONE 另记。 |
+
+跨度包含调度空档、其他任务和通信重叠，不能当作净忙碌时间。Combine 的 DONE 是软件观察上界。缺少任一活跃传输的最终 DONE 时保留点，不用别的核或 kernel 结束时间补画横条。原始 CSV 保留 Dispatch 的 M-block、行数、双行搬运数和 pass，以及 SwiGLU tile 的 M/N 坐标。GMM 轨道不变。新增下发点有读时钟和 GM 写入开销，可用根目录脚本比较 timer-on/off 的 PMU 耗时。
 
 ### HC Prenorm GEMM
 
