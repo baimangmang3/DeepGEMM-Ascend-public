@@ -68,7 +68,7 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     const bool is_sf_row_major_fp8 = y_fp8_sf.has_value() && y_fp8_sf->stride(1) == 1;
     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
     const uint32_t num_ai_cores = runtime->get_num_sms();
-    DJ_HOST_ASSERT(num_ai_cores == kNumAICores);
+    DJ_HOST_ASSERT(num_ai_cores >= kNumAICores);
     const int epilogue_block_m = get_epilogue_block_m(shape_m);
     const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
     // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
@@ -105,7 +105,7 @@ static void __instantiate() {{
         reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
         printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
-                                   shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
+                                   shape_m, shape_h, kNumAICores, workspace_layout.num_bytes + num_y_bytes).c_str());
 
     const MixArgs mix_args{
         .scales = gm_ptr<float>{3, reinterpret_cast<uintptr_t>(mix_scales.data_ptr())},
@@ -128,7 +128,7 @@ static void __instantiate() {{
         .y_sf = gm_ptr<uint16_t>{static_cast<uint64_t>(shape_h / MX_SF_DIVISOR), y_sf.has_value() ? reinterpret_cast<uintptr_t>(y_sf->data_ptr()) : 0},
         .y_sf_stride = y_sf.has_value() ? static_cast<uint32_t>(y_sf->stride(is_sf_row_major_fp4 ? 0 : 1)) : 0u};
 
-    launch_replicated(kernel, {.num_blocks = static_cast<int>(num_ai_cores)}, KernelArgs{
+    launch_replicated(kernel, {.num_blocks = static_cast<int>(kNumAICores)}, KernelArgs{
         .gm_residual = gm_ptr<uint16_t>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(residual.data_ptr())},
         .gm_fn = gm_ptr<float>{static_cast<uint64_t>(kNumRoutes * shape_h), reinterpret_cast<uintptr_t>(fn.data_ptr())},
         .workspace = reinterpret_cast<float*>(workspace.data_ptr()),

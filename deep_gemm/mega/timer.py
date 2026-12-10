@@ -27,7 +27,8 @@ LEGACY_ISSUES = ('AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_IS
 _REPLACEMENTS = dict(zip(LEGACY_ISSUES, WORK_FAMILIES))
 DYNAMIC_NAMES = [_REPLACEMENTS.get(name, name) for name in DYNAMIC_NAMES_V4]
 MAX_DYNAMIC_ITER = 8192
-N_CORE_COUNT = 96
+NUM_AIC = 36
+N_CORE_COUNT = 3 * NUM_AIC
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
 DYNAMIC_ITER_PER_CORE = (len(DYNAMIC_NAMES) + 15) // 16 * 16
 N_TIMING_COUNTER = N_CORE_COUNT * COUNTERS_PER_CORE
@@ -41,6 +42,12 @@ WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
 V8_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
 TOTAL_BUFFER_SIZE = V8_BUFFER_SIZE + (N_CORE_COUNT // 3) * 2 * MAX_DYNAMIC_ITER
+# Archived raw traces have the same per-AIC layout on 32- and 36-core builds.
+BUFFER_FORMATS = {
+    size // NUM_AIC * cores: (version, cores)
+    for size, version in ((V4_BUFFER_SIZE, 4), (V8_BUFFER_SIZE, 8), (TOTAL_BUFFER_SIZE, TIMER_PROTOCOL_VERSION))
+    for cores in (32, NUM_AIC)
+}
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
@@ -72,10 +79,10 @@ def category(family):
     return 'scalar_envelope'
 
 
-def _work_tag(raw, core, family, index, lane_idx):
-    pos = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE + WORK_FAMILIES.index(family) * MAX_DYNAMIC_ITER + index
+def _work_tag(raw, core, family, index, lane_idx, work_tag_base, aiv0_tag_base):
+    pos = work_tag_base + core * WORK_TAGS_PER_CORE + WORK_FAMILIES.index(family) * MAX_DYNAMIC_ITER + index
     if lane_idx == 1:
-        pos = V8_BUFFER_SIZE + (core * 2 + WORK_FAMILIES.index(family) - 1) * MAX_DYNAMIC_ITER + index
+        pos = aiv0_tag_base + (core * 2 + WORK_FAMILIES.index(family) - 1) * MAX_DYNAMIC_ITER + index
     tag = int(raw[pos])
     block, n = tag & 0xffffff, (tag >> 24) & 0xffff
     rows, phase, pairs = (tag >> 40) & 0x3ff, (tag >> 50) & 3, (tag >> 52) & 15
@@ -95,17 +102,22 @@ def _work_tag(raw, core, family, index, lane_idx):
 
 
 def _decode(raw, rank):
-    if len(raw) not in (V4_BUFFER_SIZE, V8_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
-        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
-    legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8, TOTAL_BUFFER_SIZE: TIMER_PROTOCOL_VERSION}[len(raw)]
+    if len(raw) not in BUFFER_FORMATS:
+        raise ValueError(f'rank {rank}: unsupported timer buffer with {len(raw)} int64 values')
+    protocol, num_aic = BUFFER_FORMATS[len(raw)]
+    num_lanes = num_aic * len(LANES)
+    timing_counter = num_lanes * COUNTERS_PER_CORE
+    timing_count_end = timing_counter + num_lanes * DYNAMIC_ITER_PER_CORE
+    work_tag_base = timing_count_end + num_lanes * TAGS_PER_CORE
+    aiv0_tag_base = work_tag_base + num_aic * WORK_TAGS_PER_CORE
+    legacy = protocol == 4
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
-    for lane in range(N_CORE_COUNT):
+    for lane in range(num_lanes):
         core, lane_idx = divmod(lane, len(LANES))
         base = lane * COUNTERS_PER_CORE
-        count_base = N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE
+        count_base = timing_counter + lane * DYNAMIC_ITER_PER_CORE
         version = int(raw[base + VERSION_OFFSET])
         if version != protocol:
             raise ValueError(f'rank {rank} lane {lane}: timer version {version}, expected {protocol}; '
@@ -139,13 +151,13 @@ def _decode(raw, rank):
             tile, rows = None, None
             args = {}
             if family in WORK_FAMILIES:
-                args = _work_tag(raw, core, family, index, lane_idx)
+                args = _work_tag(raw, core, family, index, lane_idx, work_tag_base, aiv0_tag_base)
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
                 if family == 'AIV_DISPATCH_BLOCK':
                     rows = args['rows']
             elif family in tags and 0 <= index < MAX_TAGGED_ITER:
-                tag = int(raw[N_TIMING_COUNT_END + (lane * len(tags) + tags.index(family)) * MAX_TAGGED_ITER + index])
+                tag = int(raw[timing_count_end + (lane * len(tags) + tags.index(family)) * MAX_TAGGED_ITER + index])
                 if tag < 2 or (family != 'AIV_DISPATCH_ISSUE' and tag & 1):
                     raise ValueError(f'rank {rank} lane {lane}: missing or invalid {family}[{index}] tile tag {tag}')
                 tile = (tag >> 1) - 1
@@ -200,7 +212,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
-        for lane in range(N_CORE_COUNT // len(LANES) * len(TRACKS)):
+        num_aic = BUFFER_FORMATS[len(raw)][1]
+        for lane in range(num_aic * len(TRACKS)):
             core, lane_idx = divmod(lane, len(TRACKS))
             label = TRACKS[lane_idx]
             for name, args in (('thread_name', {'name': f'group_{core:02d}_{label}'}),
@@ -257,8 +270,8 @@ def main():
     parser.add_argument('--rank', default=0, type=int)
     args = parser.parse_args()
     size = args.raw.stat().st_size
-    if size not in (V4_BUFFER_SIZE * 8, V8_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+    if size % 8 or size // 8 not in BUFFER_FORMATS:
+        parser.error('unsupported raw timer buffer size')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

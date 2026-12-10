@@ -182,7 +182,8 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 ```python
 dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
-deep_gemm.set_num_sms(32)
+if deep_gemm.get_num_sms() < 36:
+    raise RuntimeError("MegaMoE requires at least 36 available AICs per rank")
 buf = deep_gemm.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
                            num_shared_experts=1, input_dtype=dtype,
                            union_sync=None, union_port_ids=None)

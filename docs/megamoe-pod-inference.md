@@ -16,7 +16,9 @@ python -m pip wheel --no-build-isolation --no-deps . -w dist
 
 <a id="urma-combine"></a>
 
-## 2. 初始化普通 base，集体准备 V0 通道
+## 2. 检查 36 核运行环境，初始化普通 base 并准备 V0 通道
+
+每个 EP worker 绑定本 rank 的 NPU 后，先检查 DeepGEMM 可用的 AIC 数。此分支的 MegaMoE 每卡固定启动 **36 个 AIC、72 个 AIV**，URMA V0 的通道和 timer 布局使用相同核数。部署时移除旧的 `set_num_sms(32)` 限制，重新构建本分支的 wheel，重启 worker 后重新建链和捕图。上游量化算子 mHC 仍按自身的 32 AIC 布局启动。
 
 以下示例使用 8 机 × 8 rank、384 个路由专家、top‑6、1 个共享专家、hidden 5120、intermediate 2304。示例假设同一主机的 8 个进程在 EP 组中连续编号；自定义 rank 排列时，按真实拓扑填写 `rank_hosts`，每个 EP rank 都传相同的列表。
 
@@ -24,8 +26,9 @@ python -m pip wheel --no-build-isolation --no-deps . -w dist
 import torch
 import deep_gemm
 
-# 每个 EP worker 执行一次。该版本的 MegaMoE 启动 32 个 AIC。
-deep_gemm.set_num_sms(32)
+# 每个 EP worker 绑定设备后、分配 buffer 前执行一次。
+if deep_gemm.get_num_sms() < 36:
+    raise RuntimeError("MegaMoE requires at least 36 available AICs per rank")
 rank_hosts = [ep_rank // 8 for ep_rank in range(group.size())]
 base = deep_gemm.SymmBuffer(
     group, 384, capacity, 6, 5120, 2304,

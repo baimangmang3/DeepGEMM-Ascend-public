@@ -17,9 +17,9 @@ spec.loader.exec_module(timer)
 class Raw:
     """Sparse stand-in for the full device tensor."""
 
-    def __init__(self):
+    def __init__(self, num_lanes=timer.N_CORE_COUNT):
         self.data = {}
-        for lane in range(timer.N_CORE_COUNT):
+        for lane in range(num_lanes):
             base = lane * timer.COUNTERS_PER_CORE
             self.data.update({
                 base: 1000,
@@ -156,7 +156,7 @@ class TimerTests(unittest.TestCase):
     def test_native_trace_supports_shared_clock_reference(self):
         alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=1)
         with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
+            self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 108)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
         self.assertEqual(trace['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
@@ -223,12 +223,12 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['metadata']['raw_event_count'], count)
         self.assertEqual(result['metadata']['kernel_span_us'], 5)
         tracks = [e for e in result['traceEvents'] if e['name'] == 'thread_name']
-        self.assertEqual([e['tid'] for e in tracks], list(range(160)))
+        self.assertEqual([e['tid'] for e in tracks], list(range(180)))
         self.assertEqual([e['args']['name'] for e in tracks[:5]],
                          ['group_00_AIC_0', 'group_00_AIV_0', 'group_00_AIV_1_Dispatch',
                           'group_00_AIV_1_SwiGLU', 'group_00_AIV_1_Combine'])
         order = [e['args']['sort_index'] for e in result['traceEvents'] if e['name'] == 'thread_sort_index']
-        self.assertEqual(order, list(range(160)))
+        self.assertEqual(order, list(range(180)))
         events = [e for e in result['traceEvents'] if e['ph'] in ('X', 'i')]
         self.assertEqual(result['metadata']['visible_event_count'], len(events))
         self.assertFalse(any('_WAIT' in e['name'] for e in events if e['tid'] % 5 == 0))
@@ -261,6 +261,24 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['metadata']['timer_protocol'], 4)
         issue = next(e for e in result['traceEvents'] if e['name'] == 'AIV_DISPATCH_ISSUE_0')
         self.assertEqual((issue['tid'], issue['cat'], issue['args']['dispatch_rows']), (2, 'issue', 2))
+
+    def test_archived_32_core_a4_trace(self):
+        class Archived(Raw):
+            def __len__(self):
+                return timer.TOTAL_BUFFER_SIZE // 36 * 32
+
+        raw = Archived(96)
+        lane = 3 * 31 + 1
+        family = 'AIV_SWIGLU_TILE'
+        event_type = timer.DYNAMIC_NAMES.index(family)
+        count_base = 96 * timer.COUNTERS_PER_CORE
+        raw.data[count_base + lane * timer.DYNAMIC_ITER_PER_CORE + event_type] = 1
+        slot = lane * timer.COUNTERS_PER_CORE + 2 * (len(timer.FIXED_NAMES) + event_type * timer.MAX_DYNAMIC_ITER)
+        raw.data[slot], raw.data[slot + 1] = 1500, 2000
+        raw.data[timer.V8_BUFFER_SIZE // 36 * 32 + 31 * 2 * timer.MAX_DYNAMIC_ITER] = (1 << 40) | 17
+        events = timer.decode(raw)
+        self.assertEqual(len(events), 97)
+        self.assertEqual(next(e[7] for e in events if e[3] == family), 17)
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()

@@ -73,6 +73,12 @@ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
 
+namespace mega_moe {
+inline constexpr uint32_t kNumAICores = 36;
+inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+} // namespace mega_moe
+
 inline constexpr uint32_t L1SizeBytes = 512 * 1024;   // L1 per core
 inline constexpr uint32_t L0ASizeBytes = 64 * 1024;   // L0A
 inline constexpr uint32_t L0BSizeBytes = 64 * 1024;   // L0B

@@ -220,7 +220,7 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
                    low_latency.value_or(false) and handle.combine_urma_rows.defined()),
                    "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
 
     // Registered allocations must remain valid until completion
     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
