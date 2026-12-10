@@ -18,8 +18,19 @@ ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
 
 
 def get_library_root_path():
-    """Get the root path of the deep_gemm package (where include/ lives)."""
+    """Get the package root containing headers or precompiled binaries."""
     return os.path.dirname(os.path.realpath(__file__))
+
+
+_precompiled_manifest = os.path.join(get_library_root_path(), '_precompiled', 'manifest.json')
+_header_hashes = {}
+if os.path.isfile(_precompiled_manifest):
+    import json
+    with open(_precompiled_manifest, encoding='utf-8') as _manifest_file:
+        _manifest = json.load(_manifest_file)
+    if _manifest.get('format_version') != 1:
+        raise RuntimeError('Unsupported precompiled wheel manifest format')
+    _header_hashes = _manifest['header_hashes']
 
 
 from . import _C
@@ -161,7 +172,14 @@ from .locality_domain import (
     destroy_localizer,
 )
 
-# TileLang kernel implementations
-from .tilelang_ops import tf32_hc_prenorm_gemm
+# TileLang has a separate JIT/cache and is not included in a DeepJIT-only wheel.
+if os.path.isfile(_precompiled_manifest):
+    def tf32_hc_prenorm_gemm(*args, **kwargs):
+        raise RuntimeError('tf32_hc_prenorm_gemm is not included in the precompiled wheel; '
+                           'use the source wheel for this TileLang operator')
+else:
+    from .tilelang_ops import tf32_hc_prenorm_gemm
 
-_C.init(__version__, get_library_root_path())
+# A renamed wheel needs its own JIT signature alongside the original package.
+_C.init(f'{__name__}:{__version__}' if __name__ != 'deep_gemm' else __version__,
+        get_library_root_path(), _header_hashes)

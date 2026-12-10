@@ -43,7 +43,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::mega_mhc::register_apis(m);
     deep_gemm::mega_moe::register_apis(m);
     deep_gemm::mega_gate::register_apis(m);
-    deep_jit::register_python_api(m, deep_gemm::jit);
+    pybind11::class_<deep_gemm::AscendJIT, std::shared_ptr<deep_gemm::AscendJIT>>(
+        m, "Runtime", pybind11::module_local());
+    m.def("get_jit", [] { return deep_gemm::jit.get(); });
 
     // Register experimental kernels
     deep_gemm::experimental::register_apis(m);

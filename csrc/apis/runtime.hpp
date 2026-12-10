@@ -38,9 +38,27 @@ static void register_apis(py::module_& m) {
         return Runtime::get_theoretical_mk_alignment_for_contiguous_layout();
     });
 
-    m.def("init", [](const std::string& version, const std::string& library_root_path) -> void {
+    m.def("init", [](const std::string& version, const std::string& library_root_path,
+                     const std::unordered_map<std::string, std::string>& header_hashes) -> void {
         // Keep imports free of NPU runtime initialization so callers can fork.
-        init_jit(version, library_root_path);
+        init_jit(version, library_root_path, header_hashes);
+    }, py::arg("version"), py::arg("library_root_path"),
+       py::arg("header_hashes") = std::unordered_map<std::string, std::string>{});
+
+    // Packaging helper: use the pinned DeepJIT hash/parser, without initializing an NPU.
+    m.def("_inspect_jit_cache", [](const std::string& include_root, const std::string& source,
+                                   const std::string& signature, const std::string& compiler_version,
+                                   const std::string& linker_version,
+                                   const std::vector<std::string>& compiler_flags,
+                                   const std::vector<std::string>& linker_flags) {
+        deep_jit::Parser parser({include_root}, {"deep_gemm/"});
+        const auto source_hash = parser.parse_into_hash(source);
+        const deep_jit::Ascend::CompilerInfo compiler{
+            .version = compiler_version, .linker_version = linker_version};
+        auto hash = deep_jit::hash::FNV1a();
+        hash.update(signature).update(compiler.get_hash());
+        hash.update(deep_jit::str::join(compiler_flags)).update(deep_jit::str::join(linker_flags));
+        return std::make_pair(hash.update("").update(source_hash).get_hex_digest(), parser.cache);
     });
 
     m.def("set_dry_run", [](const bool value) -> void {
