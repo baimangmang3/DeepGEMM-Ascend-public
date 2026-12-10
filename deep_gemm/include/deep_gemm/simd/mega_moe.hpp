@@ -292,8 +292,8 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
 }
 
 // Fused BF16 combine reduce + sentinel check on routed rows [0..num_routed-1] followed by optional shared row.
-// When kCheck512BOnly is true (and 512B chunks arrive atomically), only the first 256B vector of each 512B chunk
-// (holding the 32B head marker) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
+// When kCheck512BOnly is true (and 512B chunks arrive atomically), only the second 256B vector of each 512B chunk
+// (holding the 32B tail flag) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
 // Stores max_u16 across checked routed elements into status[status_idx] (0xFFFF iff any checked sentinel remains).
 template <bool kHasShared, bool kCheck512BOnly = false, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
@@ -311,9 +311,9 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
 
     if constexpr (kCheck512BOnly) {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
-            combine_reduce_sentinel_vec<kHasShared, true>(
-                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
             combine_reduce_sentinel_vec<kHasShared, false>(
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+            combine_reduce_sentinel_vec<kHasShared, true>(
                 inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
         }
     } else {

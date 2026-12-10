@@ -339,7 +339,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
 #if DEEP_GEMM_COMBINE_URMA
-            constexpr bool kCheck512BOnly = DEEP_GEMM_SPARSE_COMBINE_HEAD;
+            constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
 #else
             constexpr bool kCheck512BOnly = false;
 #endif
@@ -774,12 +774,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 #if DEEP_GEMM_COMBINE_URMA
                 static_assert(kRowBytes % kSymBufferAlignmentBytes == 0);
                 constexpr uint32_t kSentinelChunkBytes = kSentinelFillBytes;
-                constexpr uint32_t kSentinelWriteBytes = DEEP_GEMM_SPARSE_COMBINE_HEAD ? kDataBlockBytes : kSentinelFillBytes;
-                constexpr uint32_t kSentinelWriteOffset = 0;
+                constexpr uint32_t kSentinelWriteBytes = kSentinelFillBytes;
 #else
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kRowBytes % kL2SectorBytes == 0) ? kL2SectorBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
-                constexpr uint32_t kSentinelWriteOffset = kSentinelChunkBytes - kSentinelWriteBytes;
 #endif
                 constexpr uint32_t kChunksPerRow = kRowBytes / kSentinelChunkBytes;
                 constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
@@ -788,7 +786,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                         const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
                         const uint64_t m_idx = kConfig.get_combine_m_idx(reset_slot, tok);
                         const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + m_idx * kConfig.hidden) +
-                                         kSentinelWriteOffset;
+                                         (kSentinelChunkBytes - kSentinelWriteBytes);
                         asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(),
                                              static_cast<uint16_t>(rows * kChunksPerRow), kSentinelWriteBytes,
                                              asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelChunkBytes, 0);

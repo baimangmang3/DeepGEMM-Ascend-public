@@ -22,11 +22,6 @@ def _urma_rank_hosts(hosts):
     return [ids[host] for host in hosts]
 
 
-def _combine_peer_config(peers):
-    hosts, atomic_512b = zip(*peers)
-    return _urma_rank_hosts(hosts), all(atomic_512b)
-
-
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
 
@@ -39,9 +34,7 @@ class SymmBuffer:
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
     LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
-    Set atomic_512b_combine on the root only after verifying 512-byte payload visibility
-    for every writer (URMA, mapped peer and self). Sparse reset requires all ranks to opt in.
-    Views share the root handle, channels and visibility contract.
+    Views share the root handle and its channels.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -53,7 +46,7 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: 'SymmBuffer | None' = None, *, atomic_512b_combine: bool = False):
+                 base: 'SymmBuffer | None' = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -71,15 +64,8 @@ class SymmBuffer:
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0)
         if base is None:
             rank_idx = group.rank()
-            rank_hosts = None
-            sparse_combine = False
-            if group.size() in (8, 16, 32, 64):
-                peers = [None] * group.size()
-                boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-                dist.all_gather_object(peers, (boot_id, atomic_512b_combine), group=group)
-                rank_hosts, sparse_combine = _combine_peer_config(peers)
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes, sparse_combine)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -93,8 +79,13 @@ class SymmBuffer:
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
          self._expert_recv_count) = slice_input_buffers(self.handle)
         if base is None:
-            if rank_hosts is not None:
-                self.handle.prepare_combine_urma(rank_hosts)
+            if group.size() in (8, 16, 32, 64):
+                # A kernel boot ID identifies the host even with per-container hostnames.
+                hosts = [None] * group.size()
+                dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
+                rank_hosts = _urma_rank_hosts(hosts)
+                if rank_hosts is not None:
+                    self.handle.prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
 

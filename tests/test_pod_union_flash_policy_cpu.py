@@ -16,15 +16,9 @@ class FlashCombinePolicyTests(unittest.TestCase):
     def test_rank_topology(self):
         path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
-        helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and
-                   n.name in ('_urma_rank_hosts', '_combine_peer_config')]
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_urma_rank_hosts')
         scope = dict(Counter=Counter)
-        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), 'exec'), scope)
-        peer_config = scope['_combine_peer_config']
-        peers = [(host, True) for host in [42, 17] * 8]
-        self.assertEqual(peer_config(peers), ([0, 1] * 8, True))
-        peers[-1] = (17, False)
-        self.assertEqual(peer_config(peers), ([0, 1] * 8, False))
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), 'exec'), scope)
         rank_hosts = scope['_urma_rank_hosts']
         self.assertEqual(rank_hosts(['local'] * 8), [])
         self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)
