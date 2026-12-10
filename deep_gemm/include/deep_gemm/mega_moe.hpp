@@ -2330,7 +2330,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     if constexpr (kConfig.block0_mte_inbox) {
         if (peer_inbox_drained != nullptr) {
-            TimerScope<kTimer> trace(timer, AIV_FINAL_CROSS_RANK_WAIT);
+            timer.start(AIV_FINAL_CROSS_RANK_WAIT);
             comm::wait_until([&]() __aicore__ {
                 if (asc_load_dev(peer_inbox_drained) >= current_epoch)
                     return true;
@@ -2339,6 +2339,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }, [&]() __aicore__ {
                 comm::print_peer_timeout(rank_idx, 2 * core_idx + 1, core_idx, asc_load_dev(peer_inbox_drained), true);
             });
+            timer.end(AIV_FINAL_CROSS_RANK_WAIT);
         }
     }
 }
