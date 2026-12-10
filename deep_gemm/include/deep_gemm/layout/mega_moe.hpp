@@ -8,6 +8,29 @@
 
 namespace deep_gemm::mega_moe::layout {
 
+// Preserve the production specializations' IDs from the AIV1 branch.
+enum class CombineWireFormat { BFloat16 = 0, MxFp8 = 2, MxFp8Optimized = 3 };
+
+constexpr uint32_t kMxUrmaPrefix = 4096;
+constexpr uint32_t mx_urma_bytes(uint32_t wire_bytes, bool split) {
+    return split ? kMxUrmaPrefix : wire_bytes;
+}
+constexpr uint32_t kCombineMxGroup = 32;
+constexpr uint32_t kCombineScaleScratchBytes = 256;
+
+__aicore__ constexpr bool is_combine_mxfp8(CombineWireFormat format) {
+    return format == CombineWireFormat::MxFp8 or format == CombineWireFormat::MxFp8Optimized;
+}
+
+__aicore__ constexpr bool supports_inplace_combine(uint32_t hidden) {
+    return hidden >= kCombineScaleScratchBytes and hidden % 128 == 0 and
+        hidden <= kCombineScaleScratchBytes * kCombineMxGroup;
+}
+
+__aicore__ constexpr uint32_t combine_mxfp8_row_bytes(uint32_t hidden) {
+    return hidden + aligned(hidden / kCombineMxGroup, kDataBlockBytes);
+}
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
@@ -228,8 +251,16 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, prev_tokens;
+    uint64_t epoch, num_experts, metadata_end;
+    // Low 32 bits retain the previous token count. The high word describes the
+    // kernel that actually ran, accessible to the benchmark after stream sync.
+    uint64_t combine_state;
 };
+static_assert(sizeof(RetiredState) == 4 * sizeof(uint64_t));
+
+__aicore__ constexpr uint32_t combine_features(CombineWireFormat format, bool gmm2_quant, bool cache_scales) {
+    return uint32_t{is_combine_mxfp8(format)} | (uint32_t{gmm2_quant} << 1) | (uint32_t{cache_scales} << 2);
+}
 
 // GM workspace layout; all offsets are relative to the allocation base
 struct Workspace {
@@ -333,6 +364,14 @@ public:
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+
+    // One epoch per routed receive slot, separate from payload (all FP8 byte patterns are legal).
+    static constexpr uint32_t kMxJournalRows = 128;
+    constexpr __aicore__ uint64_t mx_ready_index(uint64_t bank, uint64_t row) const {
+        return (bank * config.num_topk * config.num_max_tokens_per_rank + row) * (kDataBlockBytes / sizeof(uint64_t));
+    }
+    Buffer<uint64_t> mx_ready{next_offset, mx_ready_index(2, 0), kNumBufferAlignmentBytes};
+    Buffer<uint32_t> mx_journal{next_offset, kNumAICores * kMxJournalRows, kNumBufferAlignmentBytes};
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 

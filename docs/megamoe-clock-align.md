@@ -14,7 +14,7 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
 
 native 在JIT编译完成后调用 `before_launch`。回调先等待当前stream上的输入准备和timer清零完成，执行校准，再在当前stream排队sleep-until-tick，紧接融合launch。JIT冷编译及timer清零不会落在定时放行之后。组内所有rank必须以相同顺序调用；校准超时或错过deadline会报错，不把失效对齐当作成功。
 
-沿用原 `allocate_timer(device)`、原生v4缓冲布局及逐事件GM打点。测试helper在每次timer-on调用前清零原buffer；timer-off传None，仍走原无打点编译特化。设备端timer不作修改。
+历史 v4 路径沿用 `allocate_timer(device)`、v4 缓冲布局及逐事件 GM 打点。测试helper在每次timer-on调用前清零原buffer；timer-off传None，仍走原无打点编译特化。设备端timer不作修改。
 
 CSV保留本地cycle，JSON根据校准偏移映射到共同rank0 tick参考系，并保存offset、估计误差界和release记录。校准后release时间戳极差不能直接解释成物理跨卡时钟精度。未开启clock时，trace保持原rank-relative坐标。
 
@@ -39,3 +39,5 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 本分支保留 URMA V5 的 timer v4、tile tag 和物理核轨道；校准只改变 JSON 的时间坐标，CSV 仍保留本地 cycle。
 历史 v3 部署与本分支不能混用 timer buffer 或解码器，更新时须使用同版本的扩展、JIT 头文件和 Python 模块。
+
+Timer v10 使用每轮固定事件掩码和动态事件计数，同一 stream 顺序复用 buffer 时无需逐轮清零。时钟对齐回调仍在融合 kernel 下发前执行。

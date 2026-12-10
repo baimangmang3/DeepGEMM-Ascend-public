@@ -22,6 +22,19 @@ DEPLOYED_PYTHON = '/usr/local/python3.12.13/bin/python3.12'
 DEPLOYED_RUN_DIR = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs')
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
+COMBINE_ENV_KEYS = (
+    'DG_MEGA_MOE_LL_COMBINE',
+    'DG_LL_FP8_COMBINE',
+    'DG_LL_COMBINE_OPTIMIZED_SEND',
+    'DG_LL_COMBINE_GROUPED_QUANT',
+    'DG_LL_COMBINE_STAGED_QUANT',
+    'DG_LL_COMBINE_UNROLL_QUANT',
+    'DG_LL_COMBINE_GMM2_QUANT',
+    'DG_LL_COMBINE_CACHE_SCALES',
+    'DG_LL_MXFP8_SPLIT_URMA',
+    'DG_LL_COMBINE_EARLY_EPOCH',
+    'DG_LL_COMBINE_UB_JOURNAL',
+)
 
 
 def shell(host, command, *, local):
@@ -104,6 +117,7 @@ def launch(args, output, code):
     jobs = {}
     stages = {}
     logs = []
+    combine_env = [f'{name}={value}' for name, value in args.combine_env.items()]
     try:
         for node, host in enumerate(args.hosts):
             stage = (output / f'node{node:02d}' if node == 0 else
@@ -126,7 +140,7 @@ def launch(args, output, code):
             # The deployed SSH wrapper checks the final worker argument as the output directory.
             test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
-                   f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
+                   f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0', *combine_env]
             setup = []
             if args.env_file:
                 setup.append(f'source {shlex.quote(args.env_file)}')
@@ -213,8 +227,8 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] not in (4, 8):
-                    raise RuntimeError(f'Expected timer protocol 4 or 8: {directory}, rank {rank}')
+                if metadata['timer_protocol'] not in (4, 7, 8, 9, 10, 11):
+                    raise RuntimeError(f'Expected timer protocol 4, 7, 8, 9, 10 or 11: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
@@ -304,6 +318,7 @@ def main():
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
     args = parser.parse_args()
+    args.combine_env = {name: os.environ[name] for name in COMBINE_ENV_KEYS if name in os.environ}
     if restricted:
         # 受限 SSH 的 worker 从打包快照读取时钟默认值。
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
