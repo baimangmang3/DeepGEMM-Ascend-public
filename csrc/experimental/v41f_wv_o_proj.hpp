@@ -16,7 +16,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
     DJ_HOST_ASSERT(x.first.size(0) > 0);
     const int64_t m = x.first.size(0);
     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
