@@ -1839,7 +1839,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
     // Send BF16 rows
-    const auto advance_combine_push = [&]() __aicore__ {
+    const auto advance_combine_push = [&](bool burst_push = false) __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
@@ -1866,7 +1866,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        const uint32_t push_max_steps = kLowLatency ? (burst_push ? ceil_div(BLOCK_M, kNumAICores) : 1u) : kNumCommRowsPerStep;
+        for (uint32_t step_idx = 0; step_idx < push_max_steps and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             if constexpr (kTimer) {
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
@@ -2102,7 +2103,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
         if (metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
-            advance_combine_push();
+            advance_combine_push(pull_finished and (epi.phase == sched::BlockPhase::kDone or epi.phase == sched::BlockPhase::kSharedLinear2));
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);

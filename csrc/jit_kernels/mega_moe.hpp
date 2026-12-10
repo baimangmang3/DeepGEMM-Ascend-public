@@ -45,7 +45,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
-    const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    const bool interleave_nz = is_low_latency and args.num_tokens <= 128;
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
