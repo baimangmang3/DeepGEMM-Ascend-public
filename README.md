@@ -31,6 +31,9 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 
 ### Development
 
+To build separate MegaMHC and MegaMoE wheels that coexist with the complete
+`deep_gemm` package, see [standalone operator wheels](docs/operator-wheels.md).
+
 ```bash
 # Submodule must be cloned
 git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git

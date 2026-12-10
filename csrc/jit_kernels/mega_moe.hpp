@@ -7,6 +7,7 @@
 #include <deep_gemm/mega_moe_timer.hpp>
 
 #include "../jit/jit.hpp"
+#include "../utils/math.hpp"
 
 namespace deep_gemm {
 

@@ -1,0 +1,44 @@
+import os
+from pathlib import Path
+from setuptools import find_packages, setup
+import torch
+import torch_npu
+from torch.utils.cpp_extension import BuildExtension, CppExtension
+
+PACKAGE = '@PACKAGE@'
+ROOT = Path(__file__).resolve().parent
+CANN = Path(os.environ.get('ASCEND_HOME_PATH', os.environ.get(
+    'ASCEND_TOOLKIT_HOME', '/usr/local/Ascend/ascend-toolkit/latest')))
+NPU = Path(torch_npu.__file__).resolve().parent
+
+setup(
+    name=PACKAGE,
+    version='@VERSION@',
+    description='Standalone @PACKAGE@ operator for Ascend',
+    packages=find_packages(include=[PACKAGE, PACKAGE + '.*']),
+    python_requires='>=3.10',
+    install_requires=['torch', 'torch_npu'],
+    package_data={PACKAGE: ['include/**/*']},
+    zip_safe=False,
+    ext_modules=[CppExtension(
+        name=PACKAGE + '._C',
+        sources=['csrc/operator_python_api.cpp'],
+        include_dirs=[str(p) for p in (
+            CANN / 'include', NPU / 'include', NPU / 'include/third_party/acl/inc',
+            ROOT / PACKAGE / 'include', ROOT / 'third-party/deep-jit/include',
+            ROOT / 'third-party/magic_enum/include')],
+        library_dirs=[str(CANN / 'lib64'), str(NPU / 'lib')],
+        libraries=['ascendcl', 'hccl_fwk', 'hccl', 'hcomm', 'torch_npu', 'opapi', 'dl'],
+        # A different host namespace gives each package distinct RTTI/pybind
+        # types and allocation pools. This macro is NOT passed to JIT kernels:
+        # generated kernel source and installed header paths stay unchanged.
+        define_macros=[('deep_gemm', PACKAGE + '_host'),
+                       ('DG_HCCL_MEMORY_TAG_PREFIX', '"' + PACKAGE + '_standalone_"')],
+        extra_compile_args=['-std=c++20', '-O3', '-g1', '-fPIC', '-Wno-psabi',
+                            '-Wno-deprecated-declarations', '-fvisibility=hidden',
+                            '-fno-gnu-unique',
+                            f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}'],
+        extra_link_args=['-Wl,-Bsymbolic'],
+    )],
+    cmdclass={'build_ext': BuildExtension},
+)

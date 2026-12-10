@@ -1,0 +1,23 @@
+"""Standalone operator package; does not import or modify deep_gemm."""
+__version__ = '@VERSION@'
+
+import os
+import torch
+from .envs import persistent_envs
+
+for _key, _value in persistent_envs.items():
+    os.environ.setdefault(_key, _value)
+
+from . import _C
+from ._C import (
+    set_num_sms, get_num_sms, set_npu_arch, get_npu_arch,
+    use_deterministic_algorithms, get_deterministic_algorithms,
+)
+
+
+def get_library_root_path():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+# Include package identity in the JIT signature as well as the library path.
+_C.init('@PACKAGE@:' + __version__, get_library_root_path())
