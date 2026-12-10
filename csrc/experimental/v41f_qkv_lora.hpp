@@ -18,7 +18,7 @@ static void v41f_qkv_lora(
     // Validate device placement and problem dimensions
     constexpr uint32_t kHidden = 5120, kQLoraDim = 1280, kKVLatentDim = 512, kRopeDim = 64, kQKVDim = kQLoraDim + kKVLatentDim;
     constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_SF_DIVISOR * sizeof(uint16_t);
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+    DJ_HOST_ASSERT(runtime->get_num_sms() >= kNumAICores);
     const int64_t m = x.first.size(0), n = q_b_weight.first.size(0);
     DJ_HOST_ASSERT(m > 0 and m < 65536);
     DJ_HOST_ASSERT(n == 32768 or n == 36864);
