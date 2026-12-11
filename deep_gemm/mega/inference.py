@@ -54,7 +54,7 @@ class SymmBuffer:
                  base: 'SymmBuffer | None' = None,
                  *, input_dtype: torch.dtype | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
-        assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        assert activation in ('swiglu', 'swiglu_soft_clamp'), f'Unsupported activation: {activation}'
         if input_dtype is None:
             input_dtype = base.input_dtype if base is not None else torch.float8_e4m3fn
         if input_dtype not in (torch.int8, torch.float8_e4m3fn):
@@ -202,7 +202,7 @@ def transform_weights_for_mega_moe(
     activation: str = 'swiglu', *, input_dtype: torch.dtype = torch.float8_e4m3fn
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
-    assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    assert activation in ('swiglu', 'swiglu_soft_clamp'), f'Unsupported activation: {activation}'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights

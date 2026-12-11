@@ -19,6 +19,7 @@ struct MegaMoEArgs {
     mega_moe::layout::Weights weights;
     uint32_t num_tokens;
     float activation_clamp;
+    bool soft_clamp;
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
@@ -53,6 +54,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_SOFT_CLAMP {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -60,7 +62,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0, args.soft_clamp ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

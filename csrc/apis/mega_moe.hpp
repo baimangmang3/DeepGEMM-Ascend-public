@@ -123,7 +123,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
-    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
+    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and (activation == "swiglu" or activation == "swiglu_soft_clamp"));
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync, mma_type == "fp4xfp4");
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
@@ -211,7 +211,7 @@ static void fp8_fp4_mega_moe(
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
+    DJ_HOST_ASSERT((activation == "swiglu" or activation == "swiglu_soft_clamp") and fast_math);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
@@ -283,6 +283,9 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
+    const bool soft_clamp = activation == "swiglu_soft_clamp";
+    DJ_HOST_ASSERT(!soft_clamp or (activation_clamp > 0 and std::isfinite(activation_clamp)),
+                   "swiglu_soft_clamp requires a finite positive activation_clamp");
     launch_mega_moe({
         .workspace = workspace,
         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
@@ -291,7 +294,8 @@ static void fp8_fp4_mega_moe(
             cumulative_local_expert_recv_stats->data_ptr<int32_t>() : nullptr,
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
-        .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .activation_clamp = soft_clamp ? activation_clamp : static_cast<float>(c10::BFloat16(activation_clamp)),
+        .soft_clamp = soft_clamp,
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,

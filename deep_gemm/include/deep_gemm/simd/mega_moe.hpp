@@ -109,6 +109,26 @@ __simd_callee__ __attribute__((always_inline)) inline void round_to_e2m1(vector_
 #else
 // Linear1 epilogue: SwiGLU and FP8 quantization
 #endif
+#if DEEP_GEMM_SOFT_CLAMP
+// Evaluate L*tanh(x/L) in FP32 registers. The near-zero path preserves tiny BF16 inputs.
+__simd_callee__ inline void soft_bound(vector_float& x, float limit, vector_bool active) {
+    vector_float z, numerator, denominator, magnitude, threshold;
+    vector_bool small;
+    asc_abs(magnitude, x, active);
+    asc_duplicate_scalar(threshold, limit * 0.0009765625f);
+    asc_lt(small, magnitude, threshold, active);
+    asc_mul_scalar(z, x, 2.0f / limit, active);
+    // Beyond |x/L|=10 the FP32 result has already rounded to +/-limit.
+    asc_min_scalar(z, z, 20.0f, active);
+    asc_exp(z, z, active);
+    asc_add_scalar(numerator, z, -1.0f, active);
+    asc_add_scalar(denominator, z, 1.0f, active);
+    asc_div(z, numerator, denominator, active);
+    asc_mul_scalar(z, z, limit, active);
+    asc_select(x, x, z, small);
+}
+#endif
+
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
@@ -168,9 +188,14 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         // Clamp gate above and up on both sides
         #pragma unroll
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+#if DEEP_GEMM_SOFT_CLAMP
+            soft_bound(gate[pair_idx], activation_clamp, pair_mask_b32);
+            soft_bound(up[pair_idx], activation_clamp, pair_mask_b32);
+#else
             asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
             asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
             asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+#endif
             asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
         }
 
