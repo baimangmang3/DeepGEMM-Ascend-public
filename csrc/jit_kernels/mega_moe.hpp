@@ -3,6 +3,7 @@
 #include <torch/types.h>
 #include <functional>
 
+#include <deep_gemm/ep64_dispatch/layout.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
 
@@ -84,6 +85,72 @@ static void __instantiate() {{
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);
+}
+
+static void launch_dispatch_urma(const MegaMoEArgs& args, const ep64_dispatch::layout::Workspace& workspace,
+                                 uint64_t* channels, uint64_t* phase_trace, uint32_t phase_trace_capacity) {
+    const auto& config = workspace.config;
+    const bool combine_urma_enabled = args.urma_channels != nullptr;
+    DJ_HOST_ASSERT(combine_urma_enabled == (args.urma_rows != nullptr),
+                   "Combine URMA requires both channels and a row counter");
+    const bool trace_enabled = phase_trace != nullptr;
+    const auto entry = trace_enabled ? "mega_moe_impl_trace" : "mega_moe_impl";
+    const auto name = trace_enabled ? "mega_moe_dispatch_urma_trace" : "mega_moe_dispatch_urma";
+    const auto code = std::format(R"(
+#define DEEP_GEMM_COMBINE_URMA {}
+#include <deep_gemm/ep64_dispatch/mega_moe.hpp>
+
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+}}
+
+)",
+        combine_urma_enabled ? 1 : 0,
+        entry, config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+        config.num_topk, config.hidden, config.intermediate_hidden,
+        true, workspace.num_max_progress_blocks,
+        args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+        args.rms_weight != nullptr, workspace.dispatch_urma_write_batched, workspace.dispatch_urma_write_peer_owner,
+        workspace.dispatch_urma_window, workspace.dispatch_urma_route_cache,
+        workspace.dispatch_urma_first_block, workspace.dispatch_urma_reclaim_batches, workspace.dispatch_urma_direct_first_x,
+        workspace.dispatch_urma_post_only, workspace.dispatch_urma_first_block_mte, workspace.dispatch_urma_merge_payload,
+        workspace.dispatch_urma_expert_segments, workspace.dispatch_urma_interleave_pull, workspace.dispatch_urma_prioritize_epilogue,
+        workspace.dispatch_urma_pack_after_recv_counts);
+    deep_jit::ascend::CompilerOptions options;
+    options.extra_bisheng_flags.emplace_back("-std=c++17");
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code, options);
+        return;
+    }
+    const auto kernel = jit->compile(name, code, options);
+    if (args.before_launch)
+        args.before_launch();
+
+    const ep64_dispatch::layout::SymBuffer sym_buffer{
+        args.sym_buffer.base, args.sym_buffer.rank_idx, args.sym_buffer.offsets, channels};
+    const auto as_dispatch_weight = [](mega_moe::layout::LinearWeights weight) {
+        return ep64_dispatch::layout::LinearWeights{weight.data, weight.sf};
+    };
+    const ep64_dispatch::layout::Weights weights{
+        as_dispatch_weight(args.weights.l1), as_dispatch_weight(args.weights.l2),
+        as_dispatch_weight(args.weights.shared_l1), as_dispatch_weight(args.weights.shared_l2)};
+    const auto stream = get_current_npu_stream();
+    const auto launch = [&](auto... combine_args) {
+        if (trace_enabled) {
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                        args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
+                        args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps,
+                        combine_args..., phase_trace, phase_trace_capacity);
+        } else {
+            jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                        args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
+                        args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, combine_args...);
+        }
+    };
+    if (combine_urma_enabled)
+        launch(args.urma_channels, args.urma_rows);
+    else
+        launch();
 }
 
 } // namespace deep_gemm
