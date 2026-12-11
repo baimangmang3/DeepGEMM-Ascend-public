@@ -22,10 +22,6 @@ namespace deep_gemm::mega_moe {
 constexpr bool kUseSentinelCombine = true;
 constexpr uint32_t kCombineSentinelStrideBytes = layout::kNumBufferAlignmentBytes;
 
-template <const auto& kWorkspace, bool kRMSNorm>
-constexpr bool kResetCurrentCombineBank =
-    (kWorkspace.config.hidden * sizeof(bfloat16_t)) % kCombineSentinelStrideBytes == 0;
-
 using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
@@ -688,9 +684,15 @@ template <const auto& kWorkspace>
 __aicore__ __forceinline__ void reset_previous_combine_bank(__gm__ uint8_t* buffer, uint32_t aiv_idx,
                                                             uint64_t previous_combine,
                                                             __ubuf__ uint8_t* sentinel = nullptr) {
-    const bool previous_normal = (previous_combine & layout::RetiredState::kNormalCombine) != 0;
-    const uint32_t reset_tokens = previous_normal ? kWorkspace.combine_geometry.tokens : static_cast<uint32_t>(previous_combine);
-    if ((aiv_idx & 1u) != 0 or reset_tokens == 0)
+    constexpr auto geometry = kWorkspace.combine_geometry;
+    constexpr uint32_t kRowBytes = geometry.hidden * sizeof(bfloat16_t);
+    static_assert(kRowBytes % kCombineSentinelStrideBytes == 0,
+                  "Sentinel Combine geometry row bytes must be 512-byte aligned");
+    if ((aiv_idx & 1u) != 0 or (previous_combine & layout::RetiredState::kNormalCombine) == 0)
+        return;
+
+    const uint32_t reset_tokens = geometry.tokens;
+    if (reset_tokens == 0)
         return;
 
     const uint32_t rows_per_core = ceil_div(reset_tokens, kNumAICores);
@@ -699,19 +701,16 @@ __aicore__ __forceinline__ void reset_previous_combine_bank(__gm__ uint8_t* buff
     if (begin >= end)
         return;
 
-    constexpr auto geometry = kWorkspace.combine_geometry;
     if (sentinel == nullptr)
         sentinel = prepare_combine_sentinel();
-    const uint64_t previous_bank = (previous_combine & layout::RetiredState::kBank1) != 0;
-    const auto bank = kWorkspace.combine_input.get_ptr(buffer, previous_bank * kWorkspace.combine_bank_elems);
-    const uint32_t row_bytes = geometry.hidden * sizeof(bfloat16_t);
-    const uint32_t flags_per_row = row_bytes / kCombineSentinelStrideBytes;
+    const auto bank = kWorkspace.combine_input.get_ptr(buffer);
+    constexpr uint32_t kFlagsPerRow = kRowBytes / kCombineSentinelStrideBytes;
     const auto dst = reinterpret_cast<__gm__ uint8_t*>(bank) +
-                     static_cast<uint64_t>(begin) * row_bytes + kCombineSentinelStrideBytes - kDataBlockBytes;
+                     static_cast<uint64_t>(begin) * kRowBytes + kCombineSentinelStrideBytes - kDataBlockBytes;
     asc_set_ub2gm_loop_size(end - begin, geometry.topk);
-    asc_set_ub2gm_loop1_stride(0, row_bytes);
-    asc_set_ub2gm_loop2_stride(0, static_cast<uint64_t>(geometry.tokens) * row_bytes);
-    asc_copy_ub2gm_align(dst, sentinel, flags_per_row, kDataBlockBytes,
+    asc_set_ub2gm_loop1_stride(0, kRowBytes);
+    asc_set_ub2gm_loop2_stride(0, static_cast<uint64_t>(geometry.tokens) * kRowBytes);
+    asc_copy_ub2gm_align(dst, sentinel, kFlagsPerRow, kDataBlockBytes,
                          asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
     asc_set_ub2gm_loop_size(1, 1);
 }
@@ -750,6 +749,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     static_assert(not kSentinel or (
         kReduceBaseAddr % kCombineSentinelStrideBytes == 0 and
         kRowBytes % kCombineSentinelStrideBytes == 0 and
+        (kWorkspace.combine_geometry.hidden * sizeof(bfloat16_t)) % kCombineSentinelStrideBytes == 0 and
         (ub_reduce_inputs.shape_n * sizeof(bfloat16_t)) % kCombineSentinelStrideBytes == 0 and
         kWorkspace.combine_input.offset % kCombineSentinelStrideBytes == 0 and
         (kWorkspace.combine_bank_elems * sizeof(bfloat16_t)) % kCombineSentinelStrideBytes == 0),
@@ -795,11 +795,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
         // Pre-fill the 256B sentinel block before reduction so current-round reset queues behind y stores without draining MTE3.
-        __ubuf__ uint8_t* current_sentinel = nullptr;
-        if constexpr (kResetCurrentCombineBank<kWorkspace, kRMSNorm>) {
-            if (aiv_idx < num_tokens)
-                current_sentinel = prepare_combine_sentinel();
-        }
+        __ubuf__ uint8_t* current_sentinel = aiv_idx < num_tokens ? prepare_combine_sentinel() : nullptr;
         reset_previous_combine_bank<kWorkspace>(buffer, aiv_idx, previous_combine, current_sentinel);
 
         const uint32_t num_shared_ready_cores = min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores);
@@ -860,22 +856,20 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
         });
         timer.end(AIV_FINAL_REDUCE_POLL);
-        if constexpr (kResetCurrentCombineBank<kWorkspace, kRMSNorm>) {
-            // Reduction has finished all reads of this AIV's round-robin tokens.
-            if (aiv_idx < num_tokens) {
-                const uint32_t owned_tokens = ceil_div(num_tokens - aiv_idx, kNumAIVs);
-                constexpr uint32_t kFlagsPerRow = kRowBytes / kCombineSentinelStrideBytes;
+        // Reduction has finished all reads of this AIV's round-robin tokens.
+        if (aiv_idx < num_tokens) {
+            const uint32_t owned_tokens = ceil_div(num_tokens - aiv_idx, kNumAIVs);
+            constexpr uint32_t kFlagsPerRow = kRowBytes / kCombineSentinelStrideBytes;
 
-                const auto bank = kWorkspace.combine_input.get_ptr(buffer, active_bank * kWorkspace.combine_bank_elems);
-                const auto dst = reinterpret_cast<__gm__ uint8_t*>(bank) +
-                                 static_cast<uint64_t>(aiv_idx) * kRowBytes + kCombineSentinelStrideBytes - kDataBlockBytes;
-                asc_set_ub2gm_loop_size(owned_tokens, kConfig.num_topk);
-                asc_set_ub2gm_loop1_stride(0, static_cast<uint64_t>(kNumAIVs) * kRowBytes);
-                asc_set_ub2gm_loop2_stride(0, static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes);
-                asc_copy_ub2gm_align(dst, current_sentinel, kFlagsPerRow, kDataBlockBytes,
-                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
-                asc_set_ub2gm_loop_size(1, 1);
-            }
+            const auto bank = kWorkspace.combine_input.get_ptr(buffer, active_bank * kWorkspace.combine_bank_elems);
+            const auto dst = reinterpret_cast<__gm__ uint8_t*>(bank) +
+                             static_cast<uint64_t>(aiv_idx) * kRowBytes + kCombineSentinelStrideBytes - kDataBlockBytes;
+            asc_set_ub2gm_loop_size(owned_tokens, kConfig.num_topk);
+            asc_set_ub2gm_loop1_stride(0, static_cast<uint64_t>(kNumAIVs) * kRowBytes);
+            asc_set_ub2gm_loop2_stride(0, static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes);
+            asc_copy_ub2gm_align(dst, current_sentinel, kFlagsPerRow, kDataBlockBytes,
+                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
+            asc_set_ub2gm_loop_size(1, 1);
         }
     } else {
         struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
@@ -1034,7 +1028,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kResetCurrentBank, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PipelineTimer<kTimer>& timer) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -1320,13 +1314,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
         asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
         if constexpr (kSentinel) {
-            constexpr bool same_pitch = kWorkspace.combine_geometry.tokens == kConfig.num_max_tokens_per_rank and
-                                        kWorkspace.combine_geometry.hidden == kConfig.hidden;
-            const uint32_t dirty_tokens = kResetCurrentBank ? 0u :
-                ((same_pitch or num_tokens == 0) ? num_tokens : kWorkspace.combine_geometry.tokens);
             const uint64_t bank = (asc_load_dev(&retired->combine_state) ^ layout::RetiredState::kBank1) &
                                   layout::RetiredState::kBank1;
-            asc_store_dev(&retired->combine_state, bank | dirty_tokens);
+            asc_store_dev(&retired->combine_state, bank);
         } else {
             asc_store_dev(&retired->combine_state, layout::RetiredState::kNormalCombine);
         }
@@ -2287,8 +2277,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if ASCEND_IS_AIC {
         PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
         timer.start(KERNEL_TIMING_IDX);
-        aic_gemm_pipeline<kWorkspace, kLowLatency, kResetCurrentCombineBank<kWorkspace, kRMSNorm>>(
-            buffer, num_tokens, rank_idx, weights, core_idx, timer);
+        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
         timer.end(KERNEL_TIMING_IDX);
         timer.flush();
         return;

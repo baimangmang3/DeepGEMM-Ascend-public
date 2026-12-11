@@ -231,7 +231,6 @@ struct RetiredState {
     static constexpr uint64_t kBank1 = 1ull << 32;
     static constexpr uint64_t kNormalCombine = 1ull << 33;
 
-    // Low 32 bits record the number of rows awaiting sentinel restoration.
     uint64_t epoch, num_experts, metadata_end, combine_state;
 };
 
