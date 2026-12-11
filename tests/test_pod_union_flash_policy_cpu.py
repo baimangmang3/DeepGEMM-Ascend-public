@@ -33,7 +33,8 @@ class FlashCombinePolicyTests(unittest.TestCase):
 
         class Buffer:
             def __init__(self, group, experts, capacity, topk, hidden, intermediate,
-                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None):
+                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None,
+                         block0_mte_inbox=False):
                 self.sync = base.sync if base else union_sync
                 self.capacity = capacity
                 if base is None:

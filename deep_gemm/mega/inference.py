@@ -40,6 +40,9 @@ class SymmBuffer:
     Use base to share one allocation across sequential configurations.
     LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
     Views share the root handle and its channels.
+    Set block0_mte_inbox=True collectively on EP8 or EP64 for optional MTE prewrites
+    of expert 0 input in the first routed block. Each destination's expert 0
+    must receive at most 256 rows. Views inherit the inbox reservation.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -52,7 +55,8 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None,
+                 block0_mte_inbox: bool = False):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -71,12 +75,17 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.activation = activation
 
-        if base is not None and (base.x is None or base.input_dtype != input_dtype):
-            raise ValueError("A view must use the activation dtype of its base buffer")
+        if base is not None:
+            if base.x is None or base.input_dtype != input_dtype:
+                raise ValueError("A view must use the activation dtype of its base buffer")
+            if block0_mte_inbox and not base._block0_mte_inbox:
+                raise ValueError("The block-0 MTE inbox must be reserved by the base buffer")
+            block0_mte_inbox = base._block0_mte_inbox
+        self._block0_mte_inbox = block0_mte_inbox
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0, block0_mte_inbox)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -259,6 +268,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     to record a pipeline trace. Keep it alive until stream completion.
     Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
     Non-LL uses MTE. Other group sizes support non-LL only.
+    Block-0 MTE inbox buffers require the low-latency path.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """

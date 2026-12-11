@@ -261,6 +261,23 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
+def expert_receive_counts(case):
+    buffer = case.buffer
+    topk_idx = case.topk_idx.cpu().flatten()
+    topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < buffer.num_experts)]
+    counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=case.y.device, dtype=torch.int32)
+    dist.all_reduce(counts, group=buffer.group)
+    return counts.reshape(buffer.group.size(), -1)
+
+
+def check_block0_inbox_routes(case):
+    counts = expert_receive_counts(case)
+    rows = counts[:, 0].cpu().tolist()
+    if any(count > 256 for count in rows):
+        raise ValueError(f'--block0-mte-inbox requires at most 256 rows per destination expert 0, got {rows}')
+    return counts
+
+
 def check_correctness(case, num_runs, low_latency=None):
     buffer = case.buffer
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
@@ -270,6 +287,7 @@ def check_correctness(case, num_runs, low_latency=None):
         # Alternate inputs, ending on the original seed for benchmarking
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
+        validated_counts = check_block0_inbox_routes(case) if getattr(buffer, '_block0_mte_inbox', False) else None
         case.y.fill_(float('nan'))
         output = case.run_fused(stats, low_latency=low_latency)
         if seed_offset not in references:
@@ -277,7 +295,8 @@ def check_correctness(case, num_runs, low_latency=None):
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
-            if low_latency is None and buffer.group.size() in (8, 16, 32, 64) and seed_offset == 0:
+            if (low_latency is None and validated_counts is None
+                    and buffer.group.size() in (8, 16, 32, 64) and seed_offset == 0):
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
@@ -293,11 +312,8 @@ def check_correctness(case, num_runs, low_latency=None):
                 check_output(output, case.run_baseline(synchronize_compile=True), case.rms_weight, case.rms_eps)
 
             # Count routed selections independently, including duplicates
-            topk_idx = case.topk_idx.cpu().flatten()
-            topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < buffer.num_experts)]
-            recv_counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=output.device, dtype=torch.int32)
-            dist.all_reduce(recv_counts, group=buffer.group)
-            recv_counts = recv_counts.reshape(buffer.group.size(), -1)[buffer.group.rank()]
+            recv_counts = validated_counts if validated_counts is not None else expert_receive_counts(case)
+            recv_counts = recv_counts[buffer.group.rank()]
             references[seed_offset] = output.view(torch.int16).clone(), recv_counts
 
         expected_bits, recv_counts = references[seed_offset]
@@ -364,18 +380,19 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    block0_inbox = getattr(args, 'block0_mte_inbox', False)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared, 0)[0]
+            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared, 0, block0_inbox)[0]
         return num_bytes, capacity, experts, topk, shared
 
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(
         group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
-        num_shared_experts=shared)
+        num_shared_experts=shared, block0_mte_inbox=block0_inbox)
     timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
@@ -410,7 +427,7 @@ def test(local_rank, args):
                         case.run_fused(low_latency=args.low_latency, timer=timer)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
-                    if (not args.skip_correctness and args.low_latency is None
+                    if (not block0_inbox and not args.skip_correctness and args.low_latency is None
                             and num_ranks in (8, 16, 32, 64) and config[3] <= 4096):
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
@@ -425,6 +442,8 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
+                if block0_inbox:
+                    check_block0_inbox_routes(case)
                 if local_rank == 0:
                     print(f'{config} | low_latency={args.low_latency} | ', end='', flush=True)
                 if not args.skip_correctness:
@@ -511,6 +530,8 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
+    parser.add_argument('--block0-mte-inbox', action='store_true',
+                        help='Use exact MTE prewrites for block 0 after checking destination expert-0 route counts')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
@@ -537,6 +558,8 @@ if __name__ == '__main__':
         parser.error('--profile-timer requires profiling (omit --skip-prof)')
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
+    if args.block0_mte_inbox and args.low_latency == '0':
+        parser.error('--block0-mte-inbox requires the low-latency path')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

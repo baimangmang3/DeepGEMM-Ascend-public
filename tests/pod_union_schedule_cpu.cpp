@@ -17,11 +17,13 @@ constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layou
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 // The target and speculative draft share one registered allocation in EP64 decode.
-template <bool NativeA4>
+template <bool NativeA4, bool Block0MteInbox = false>
 constexpr bool check_shared_combine_layout() {
-    constexpr layout::Workspace target{{64, 384, 1, 1024, 6, 5120, 2304, layout::PodUnionSync::kOff, NativeA4}};
-    constexpr layout::Workspace draft{{64, 128, 1, 1024, 3, 5120, 2304, layout::PodUnionSync::kOff, NativeA4},
-                                      target.num_max_progress_blocks, target.combine_geometry};
+    constexpr layout::Workspace target{
+        {64, 384, 1, 1024, 6, 5120, 2304, layout::PodUnionSync::kOff, NativeA4, Block0MteInbox}};
+    constexpr layout::Workspace draft{
+        {64, 128, 1, 1024, 3, 5120, 2304, layout::PodUnionSync::kOff, NativeA4, Block0MteInbox},
+        target.num_max_progress_blocks, target.combine_geometry};
     constexpr auto combine_end = target.combine_input.offset + 2 * target.combine_bank_elems * sizeof(uint16_t);
     static_assert(draft.combine_input.offset == target.combine_input.offset);
     static_assert(draft.combine_bank_elems == target.combine_bank_elems);
@@ -29,10 +31,21 @@ constexpr bool check_shared_combine_layout() {
     static_assert(target.input.acts.data.offset >= combine_end && target.shared_output.offset >= combine_end);
     static_assert(draft.x_A4.offset >= combine_end && draft.x_A4_sf.offset >= combine_end);
     static_assert(target.x_A4.offset >= combine_end && target.x_A4_sf.offset >= combine_end);
+    if constexpr (Block0MteInbox) {
+        static_assert(draft.dispatch_inbox_open.offset == target.dispatch_inbox_open.offset);
+        static_assert(draft.dispatch_inbox_drained.offset == target.dispatch_inbox_drained.offset);
+        static_assert(draft.dispatch_inbox_lane_drained.offset == target.dispatch_inbox_lane_drained.offset);
+        static_assert(draft.dispatch_inbox_ready.offset == target.dispatch_inbox_ready.offset);
+        static_assert(draft.dispatch_inbox_open.offset >= combine_end);
+        static_assert(draft.dispatch_inbox_data.offset > draft.x_A4_sf.offset);
+        static_assert(target.dispatch_inbox_data.offset > target.x_A4_sf.offset);
+    }
     return draft.num_aligned_bytes <= target.num_aligned_bytes;
 }
 static_assert(check_shared_combine_layout<false>());
 static_assert(check_shared_combine_layout<true>());
+static_assert(check_shared_combine_layout<false, true>());
+static_assert(check_shared_combine_layout<true, true>());
 
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};

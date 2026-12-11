@@ -29,7 +29,7 @@ namespace py = pybind11;
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
-                                       uint32_t pod_union_sync, bool native_a4) {
+                                       uint32_t pod_union_sync, bool native_a4, bool block0_mte_inbox) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
@@ -38,6 +38,9 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                    "Invalid POD Union sync mode {}", pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
                    "POD Union phases require EP32 or EP64");
+    DJ_HOST_ASSERT(not block0_mte_inbox or (layout::supports_block0_mte_inbox(num_ranks) and
+                                          union_sync == layout::PodUnionSync::kOff),
+                   "The block-0 MTE inbox requires EP8 or EP64 without POD Union");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
@@ -49,7 +52,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, union_sync, native_a4}};
+                               num_topk, hidden, intermediate_hidden, union_sync, native_a4, block0_mte_inbox}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -91,6 +94,8 @@ struct SymmBuffer {
     layout::Workspace get_workspace(layout::Config config) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
+        DJ_HOST_ASSERT(num_max_progress_blocks == 0 or block0_mte_inbox == config.block0_mte_inbox,
+                       "The block-0 MTE inbox option must match the registered buffer layout");
         const layout::Workspace workspace{config, num_max_progress_blocks, combine_geometry};
         const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden};
         DJ_HOST_ASSERT(requested.bank_elems() <= workspace.combine_bank_elems,
@@ -101,15 +106,18 @@ struct SymmBuffer {
         combine_geometry = workspace.combine_geometry;
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
+        block0_mte_inbox = config.block0_mte_inbox;
         return workspace;
     }
 
     bool has_layout() const { return num_max_progress_blocks != 0; }
+    bool has_block0_mte_inbox() const { return block0_mte_inbox; }
 
 private:
     layout::CombineGeometry combine_geometry{};
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
+    bool block0_mte_inbox = false;
 };
 
 static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
@@ -122,10 +130,12 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
+    bool block0_mte_inbox = false) {
     DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync, mma_type == "fp4xfp4");
+                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync,
+                                          mma_type == "fp4xfp4", block0_mte_inbox);
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
         const bool initialize_banks = !handle.has_layout();
         const auto workspace = handle.get_workspace(config);
@@ -217,7 +227,8 @@ static void fp8_fp4_mega_moe(
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
     // Use the registered layout dimensions, then validate tensors against them
     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts, 0, native_a4).config);
+                                                               hidden, intermediate_hidden, num_shared_experts, 0,
+                                                               native_a4, handle.has_block0_mte_inbox()).config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
@@ -342,7 +353,7 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("block0_mte_inbox") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),

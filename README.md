@@ -64,6 +64,20 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### MegaMoE 首块 MTE 预写
+
+在 EP8 或 EP64 的低时延分发中，创建 `deep_gemm.SymmBuffer` 时可集体指定 `block0_mte_inbox=True`。源卡用搬运引擎 MTE 将目标卡专家 0 的输入提前写入暂存区。接收核在首块使用当前轮已就绪的行，其余行走原有 MTE 远端读。
+
+该选项默认关闭，缓冲区视图继承基缓冲区的预留设置。融合调用使用 `low_latency=True`，每张目标卡的专家 0 每轮最多接收 **256 条有效路由**，允许为 0。发送核观察到本地元数据完成后停止发起新的预写，暂存区复用前等待本轮已发出的写入完成。低时延 Combine 沿用上游的 V0 URMA 和集体建链。
+
+`tests/test_mega_moe.py --block0-mte-inbox` 在真实执行前跨卡核对每个目标专家 0 的实际行数。以下回归用同一输入比较开启与关闭两种路径的 BF16 输出和专家接收计数。
+
+```bash
+python tests/test_mega_moe_block0_mte_inbox.py --num-tokens 32 64 128 256
+```
+
+单机 8 卡设置 `WORLD_SIZE=1` 和 `RANK=0`。八机各 8 卡设置 `WORLD_SIZE=8`，分配节点编号 `RANK=0..7`，并在各节点使用相同的 `MASTER_ADDR` 和 `MASTER_PORT`。
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:
