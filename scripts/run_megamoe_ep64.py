@@ -115,8 +115,6 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', str(args.low_latency),
                     '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
-            if args.combine_policy != 'auto':
-                test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -213,8 +211,8 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] not in (4, 8):
-                    raise RuntimeError(f'Expected timer protocol 4 or 8: {directory}, rank {rank}')
+                if metadata['timer_protocol'] not in (4, 8, 9):
+                    raise RuntimeError(f'Expected timer protocol 4, 8 or 9: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
@@ -283,8 +281,6 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')

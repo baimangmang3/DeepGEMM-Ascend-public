@@ -72,7 +72,6 @@ def worker(local_rank, args):
     import torch.distributed as dist
 
     import deep_gemm
-    from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
     from deep_gemm.testing.envs import init_dist
     from test_mega_moe import MegaMoECase
 
@@ -80,39 +79,25 @@ def worker(local_rank, args):
     owners = []
     try:
         experts = experts_for_world(world)
-        rank_hosts = [r // LOCAL_RANKS for r in range(world)]
-        cases = [
-            (tokens, select_pod_union_flash_policy(
-                tokens, ep=world, local_ranks=LOCAL_RANKS, hidden=HIDDEN,
-                intermediate_hidden=INTERMEDIATE, experts=experts, topk=TOPK,
-                shared=SHARED, low_latency=True,
-            )) for tokens in args.num_tokens
-        ]
-        if any(policy.union_sync is not None for _, policy in cases):
-            raise ValueError('the selected Combine policy uses POD Union, which is incompatible with block-0 MTE inbox')
+        # Each owner automatically prepares its LL Combine channels in SymmBuffer.
         for inbox_enabled in (False, True):
             owners.append(deep_gemm.SymmBuffer(
                 group, experts, max(args.num_tokens), TOPK, HIDDEN, INTERMEDIATE,
                 num_shared_experts=SHARED, block0_mte_inbox=inbox_enabled,
             ))
-        if any(policy.combine_urma for _, policy in cases):
-            for buffer in owners:
-                buffer.prepare_combine_urma(rank_hosts)
-
-        for tokens, policy in cases:
+        for tokens in args.num_tokens:
             case = MegaMoECase(group, HIDDEN, INTERMEDIATE, experts, TOPK, tokens, SHARED,
                                activation_clamp=10, with_baseline=False, routing='balanced', base=owners[0])
             inbox = None
             try:
                 inbox = deep_gemm.SymmBuffer(group, experts, tokens, TOPK, HIDDEN, INTERMEDIATE,
                                              num_shared_experts=SHARED, base=owners[1])
-                case.combine_urma = policy.combine_urma
                 verify_case(case, inbox, tokens, seed_offset=0, mask_expert0=False)
                 if tokens == 32:
                     verify_case(case, inbox, tokens, seed_offset=0, mask_expert0=True)
                 verify_case(case, inbox, tokens, seed_offset=1, mask_expert0=False)
                 if rank == 0:
-                    print(f'EP{world} BS{tokens} Combine={policy.backend} passed BF16 and expert count checks', flush=True)
+                    print(f'EP{world} BS{tokens} LL passed BF16 and expert count checks', flush=True)
             finally:
                 if inbox is not None:
                     inbox.destroy()

@@ -1,5 +1,5 @@
-from collections.abc import Sequence
-from typing import Literal
+from collections import Counter
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -9,8 +9,26 @@ from .. import _C
 BLOCK_N = _C._mega_moe_block_n
 
 
+def _urma_rank_hosts(hosts):
+    counts = Counter(hosts)
+    if len(counts) == 1:
+        return [] if len(hosts) == 8 else None
+    if len(set(counts.values())) != 1:
+        return None
+    per_host = next(iter(counts.values()))
+    if per_host & (per_host - 1):
+        return None
+    ids = {host: index for index, host in enumerate(counts)}
+    return [ids[host] for host in hosts]
+
+
 class SymmBuffer:
     """Shared storage for MegaMoE UBMEM pull/push.
+
+    input_dtype selects routed weight preparation and intermediate tensor views.
+    Use torch.int8 for two packed MXFP4 E2M1 values per byte, or
+    torch.float8_e4m3fn for MXFP8. All ranks must select the same format.
+    Prepare weights from their original tensors with buffer.transform_weights().
 
     Routed input, intermediate and output buffers use separate rings with the same block capacity
 
@@ -20,13 +38,11 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
-    Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
-    or 'v5' for bounded Combine lag with fixed M-blocks.
-    All ranks must use the same mapping and mode. Views inherit both from their base.
-    Set block0_mte_inbox=True collectively on EP8 or EP64 to prewrite expert 0 input rows
-    for the first routed block. Each destination's expert 0 must receive at most
-    256 rows. Views inherit the inbox reservation from their base.
+    LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
+    Views share the root handle and its channels.
+    Set block0_mte_inbox=True collectively on EP8 or EP64 for optional MTE prewrites
+    of expert 0 input in the first routed block. Each destination's expert 0
+    must receive at most 256 rows. Views inherit the inbox reservation.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -39,11 +55,15 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 *, input_dtype: torch.dtype | None = None,
                  block0_mte_inbox: bool = False):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+        if input_dtype is None:
+            input_dtype = base.input_dtype if base is not None else torch.float8_e4m3fn
+        if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+            raise ValueError('Expected packed MXFP4 int8 or float8_e4m3fn activations')
+        mma_type = 'fp4xfp4' if input_dtype == torch.int8 else 'fp8xfp4'
         self.group = group
         self.num_experts = num_experts
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -51,40 +71,21 @@ class SymmBuffer:
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
         self.num_shared_experts = num_shared_experts
+        self.input_dtype = input_dtype
         self.mma_type = mma_type
         self.activation = activation
 
-        port_ids = None if union_port_ids is None else tuple(union_port_ids)
-        if union_sync not in (None, 'v2', 'v3', 'v4', 'v5'):
-            raise ValueError("union_sync must be 'v2', 'v3', 'v4' or 'v5'")
-        sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5}[union_sync]
         if base is not None:
-            if port_ids is not None and port_ids != base._union_port_ids:
-                raise ValueError('POD Union port mapping must match the base buffer')
-            if sync_mode and sync_mode != base._union_sync_mode:
-                raise ValueError('POD Union sync mode must match the base buffer')
+            if base.x is None or base.input_dtype != input_dtype:
+                raise ValueError("A view must use the activation dtype of its base buffer")
             if block0_mte_inbox and not base._block0_mte_inbox:
-                raise ValueError('The block-0 MTE inbox must be reserved by the base buffer')
-            port_ids = base._union_port_ids
-            sync_mode = base._union_sync_mode
+                raise ValueError("The block-0 MTE inbox must be reserved by the base buffer")
             block0_mte_inbox = base._block0_mte_inbox
-        elif port_ids is not None and union_sync is None:
-            sync_mode = 3
-        if port_ids is None and sync_mode:
-            raise ValueError('union_sync requires the physical port mapping in union_port_ids')
-        if port_ids is not None:
-            ports = port_ids[::8]
-            size = group.size()
-            if (size not in (32, 64) or len(port_ids) != size or len(set(ports)) != size // 8
-                    or tuple(port for port in ports for _ in range(8)) != port_ids):
-                raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
-        self._union_port_ids = port_ids
-        self._union_sync_mode = sync_mode
         self._block0_mte_inbox = block0_mte_inbox
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode, block0_mte_inbox)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0, block0_mte_inbox)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -100,8 +101,15 @@ class SymmBuffer:
         (self.x, self.x_sf, self.topk_idx, self.topk_weights,
          self.shared_l1_acts, self.shared_l1_acts_sf, self.shared_l2_acts, self.shared_l2_acts_sf,
          self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf,
-         self._expert_recv_count) = slice_input_buffers(self.handle)
+         self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
         if base is None:
+            if group.size() in (8, 16, 32, 64):
+                # A kernel boot ID identifies the host even with per-container hostnames.
+                hosts = [None] * group.size()
+                dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
+                rank_hosts = _urma_rank_hosts(hosts)
+                if rank_hosts is not None:
+                    self.handle.prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
 
@@ -110,7 +118,7 @@ class SymmBuffer:
         self.handle = None
         self.buffer = None
         self.group = None
-        self.x = self.x_sf = None
+        self.x = self.x_sf = self.x_A4 = self.x_A4_sf = None
         self.topk_idx = self.topk_weights = None
         self.shared_l1_acts = self.shared_l1_acts_sf = None
         self.shared_l2_acts = self.shared_l2_acts_sf = None
@@ -122,13 +130,28 @@ class SymmBuffer:
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
+    def mhc_outputs(self, num_tokens: int, *, use_a4: bool = False):
+        """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE y_fp4."""
+        if not 0 <= num_tokens <= self.num_max_tokens_per_rank:
+            raise ValueError("num_tokens exceeds the symmetric buffer capacity")
+        return dict(y_fp8=self.x[:num_tokens], y_fp8_routed_sf=self.x_sf[:num_tokens],
+                    y_fp4=self.x_A4[:num_tokens] if use_a4 else None,
+                    y_routed_sf=self.x_A4_sf[:num_tokens] if use_a4 else None)
+
+    def transform_weights(self, l1_weights, l2_weights):
+        """Prepare routed or shared weights for the dtype of this buffer."""
+        return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)
+
     def prepare_combine_urma(self, rank_hosts: list[int] | None = None) -> torch.Tensor:
         """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
 
         Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
         """
         assert self.handle is not None
-        rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
+        hosts = _urma_rank_hosts(rank_hosts) if rank_hosts else []
+        if hosts is None:
+            raise ValueError('Combine URMA requires equal power-of-two rank counts per host, or local EP8')
+        rows = self.handle.prepare_combine_urma(hosts)
         dist.barrier(self.group)
         return rows
 
@@ -137,10 +160,10 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
+def _transform_weight_nz(t: torch.Tensor, native_a4: bool) -> torch.Tensor:
     # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
+    num_packed_cols = 16 if t.dtype == torch.int8 and not native_a4 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -185,7 +208,7 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu', *, input_dtype: torch.dtype = torch.float8_e4m3fn
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
@@ -204,8 +227,11 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
-    if l1_w.dtype == torch.int8:
+    if input_dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("Unsupported MegaMoE input dtype")
+    native_a4 = input_dtype == torch.int8
+    l1_w, l2_w = _transform_weight_nz(l1_w, native_a4), _transform_weight_nz(l2_w, native_a4)
+    if l1_w.dtype == torch.int8 and not native_a4:
         l1_sf = _scale_fp4_weight_sf(l1_sf)
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
@@ -226,19 +252,23 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
-                     combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+
+    x and x_sf in sym_buffer contain MXFP8 activations and their scales.
+    Passing packed int8 y_fp4 selects routed A4W4. Populate sym_buffer.x_A4_sf
+    with its independent packed scales. Using sym_buffer.x_A4 avoids a copy.
+    Shared experts always consume x and x_sf. Prepare routed weights for the
+    selected mode and use the same mode on every rank.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
-    preparing channels on the buffer. All ranks must use the same backend.
-    Buffers configured with union_port_ids require explicit low_latency=True.
-    A block0_mte_inbox buffer requires explicit low_latency=True and no POD Union.
-    Both MTE and URMA Combine follow their existing selection and setup rules.
+    Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
+    Non-LL uses MTE. Other group sizes support non-LL only.
+    Block-0 MTE inbox buffers require the low-latency path.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
@@ -256,5 +286,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4
     )

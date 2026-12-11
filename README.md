@@ -1,5 +1,7 @@
 # DeepGEMM Ascend
 
+**本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
 DeepGEMM Ascend provides a lightweight abstraction over the Ascend MAD (matrix multiply-add) primitives, hiding much of the complexity associated with fractal layouts, alignment constraints, address calculations, and verbose low-level parameters. This enables GEMM kernels to remain both concise and efficient. DeepGEMM Ascend makes extensive use of Ascend-specific optimization techniques, such as sparse data loading and coroutine-based pipelining, to approach the performance limits of the Ascend hardware. These implementations can also serve as references for extreme performance optimization on the Ascend platform.
@@ -26,15 +28,14 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 - Torch NPU package `torch_npu`
 - Python 3.10 or higher
 - Compilers and standard libraries with C++20 `<format>` support
-- `tilelang`, used by the HC prenorm kernel (declared as a package dependency)
+- `tilelang`, used by the separate HC prenorm kernel in the full source tree; not needed by the POD wheel
 - `tree-sitter` and `tree-sitter-cpp`, used to generate Python type stubs when building from source
 
 ### Development
 
 ```bash
-# Submodule must be cloned
-git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git
-cd DeepGEMM-Ascend
+# Run in this checkout for source development
+git submodule update --init --recursive
 
 # Link some essential includes and build the C++ extension
 cat develop.sh
@@ -43,9 +44,7 @@ cat develop.sh
 
 ### Installation
 
-```bash
-pip install . --no-build-isolation
-```
+For the `deep_gemm_pod` wheel, build from this checkout and install it into the model worker's Python environment. See the [POD build and installation commands](docs/megamoe-pod-inference.md#pod-install).
 
 ## Interfaces
 
@@ -67,21 +66,17 @@ deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 
 ### MegaMoE 首块 MTE 预写
 
-在低时延分发中，`block0_mte_inbox=True` 让源卡用片上搬运引擎 MTE 提前把专家 0 所需的激活和缩放系数写到目标卡的暂存区。目标卡处理第一个专家输入块时检查当前轮次的就绪标记。命中就读本地暂存区，未命中就继续用 MTE 从源卡读取。
+在 EP8 或 EP64 的低时延分发中，创建 `deep_gemm.SymmBuffer` 时可集体指定 `block0_mte_inbox=True`。源卡用搬运引擎 MTE 将目标卡专家 0 的输入提前写入暂存区。接收核在首块使用当前轮已就绪的行，其余行走原有 MTE 远端读。
 
-创建 `deep_gemm.SymmBuffer` 时，所有 rank 必须一起开启该选项。调用方必须保证**每张目标卡的专家 0 每轮最多接收 256 条有效路由**，允许为 0。专家 0 为空时无需预写它的输入。该选项默认关闭，支持 EP8 和 EP64，融合算子调用须显式设置 `low_latency=True`。
+该选项默认关闭，缓冲区视图继承基缓冲区的预留设置。融合调用使用 `low_latency=True`，每张目标卡的专家 0 每轮最多接收 **256 条有效路由**，允许为 0。发送核观察到本地元数据完成后停止发起新的预写，暂存区复用前等待本轮已发出的写入完成。低时延 Combine 沿用上游的 V0 URMA 和集体建链。
 
-首块预写适用于不使用 POD Union 分组通信的 MTE 与 V0 URMA Combine。Combine 负责把专家结果回传并汇总。回归脚本按上游自动策略为两条路径选择同一 Combine 后端，使用 URMA 时在两块缓冲区上分别集体建链。
-
-发送核在每批预写前检查对应的本地路由元数据。观察到元数据完整后，该核停止发起新的预写，已经下发的写入继续完成。退出前等待对端完成本轮预写，再允许下一轮复用暂存区。使用 `base` 创建缓冲区视图时，视图继承基缓冲区的预留设置。
-
-单机 8 卡（EP8）和八机各 8 卡（EP64）可执行以下回归。它用相同的种子、激活、路由和权重比较默认路径与预写路径，逐卡核对 BF16 输出和专家接收计数。BS32 额外覆盖专家 0 为空的情况。
-
-EP64 在每台机器设置 `WORLD_SIZE=8`、各自的节点编号 `RANK=0..7`，以及相同的 `MASTER_ADDR` 和 `MASTER_PORT`，然后分别运行命令。EP8 使用 `WORLD_SIZE=1`、`RANK=0`。
+`tests/test_mega_moe.py --block0-mte-inbox` 在真实执行前跨卡核对每个目标专家 0 的实际行数。以下回归用同一输入比较开启与关闭两种路径的 BF16 输出和专家接收计数。
 
 ```bash
 python tests/test_mega_moe_block0_mte_inbox.py --num-tokens 32 64 128 256
 ```
+
+单机 8 卡设置 `WORLD_SIZE=1` 和 `RANK=0`。八机各 8 卡设置 `WORLD_SIZE=8`，分配节点编号 `RANK=0..7`，并在各节点使用相同的 `MASTER_ADDR` 和 `MASTER_PORT`。
 
 ### Utilities
 
@@ -179,6 +174,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
+推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |
@@ -192,6 +189,30 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 串接 mHC 和 MegaMoE
+
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
+
+```python
+import torch
+import deep_gemm_pod
+
+dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
+buf = deep_gemm_pod.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
+                               num_shared_experts=1, input_dtype=dtype)
+w1, w2 = buf.transform_weights(raw_w1, raw_w2)
+shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
+
+quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
+deep_gemm_pod.mega_mhc(**mhc_args, **quant)
+buf.topk_idx[:tokens].copy_(expert_ids)
+buf.topk_weights[:tokens].copy_(routing_weights)
+deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
+                               y_fp4=quant["y_fp4"])
+```
+
+`y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
@@ -201,20 +222,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
-
-| 每卡 BS | Combine |
-| --- | --- |
-| 32、64、128、256 | V0 URMA |
-| 512、1024 | V5 Lag |
-
-对表中的 V0 档位，`DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS` 默认是 `32`。设为 `256` 时，BS32、64、128 选 MTE，BS256 仍选 V0 URMA。其他档位和模型形状沿用 MTE。`--combine-policy mte` 可固定使用 MTE 对照。
-
-该策略按每张源卡的输入 token 数选择 Combine。首块 MTE 预写的 256 行上限按每张目标卡的专家 0 单独统计。
-EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
-V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
-Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
-
+EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
@@ -240,14 +248,16 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-当前采集使用 timer v8，支持离线解码 v4 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v9，支持离线解码 v4 和 v8 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
 
 ```bash
 git submodule update --init --recursive
-python -m pip install . --no-build-isolation
+# The source benchmark imports deep_gemm.testing from this checkout.
+bash develop.sh
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 export DG_JIT_CACHE_DIR=/absolute/version-specific/jit
 export TRACE_ROOT=/absolute/version-specific/traces

@@ -83,14 +83,6 @@ def checked_wheel(tests, wheel):
                 wheel_sha=wheel_hash, members=members, native=native)
 
 
-def union_options(sync, ports):
-    if sync is None and ports is None:
-        return {}
-    need(sync in ("v2", "v3", "v4", "v5") and ports is not None and len(ports) == len(set(ports)) == NODES,
-         "Provide --union-sync v2/v3/v4/v5 and eight distinct --union-port-order IDs in --hosts order")
-    return dict(union_sync=sync, union_port_ids=[port for port in ports for _ in range(LOCAL)])
-
-
 def prepare(args):
     run, wheel = args.run.resolve(), args.wheel.resolve()
     tests = Path(__file__).resolve().parent
@@ -98,14 +90,13 @@ def prepare(args):
              args.hosts.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     need(len(hosts) == len(set(hosts)) == NODES, "Need 8 distinct ordered host IPv4 addresses")
     need(1024 <= args.port <= 65535 and args.timeout >= 60, "Bad port or timeout")
-    union = union_options(args.union_sync, args.union_port_order)
     receipt = checked_wheel(tests, wheel)
     run.mkdir()
     for name in FILES:
         shutil.copyfile(tests / name, run / name)
     for name in ("control", "nodes"):
         (run / name).mkdir()
-    save(run / "manifest.json", dict(**receipt, **union, hosts=hosts, port=args.port, timeout=args.timeout,
+    save(run / "manifest.json", dict(**receipt, hosts=hosts, port=args.port, timeout=args.timeout,
                                     wheel=str(wheel), allow_alarm_node=None,
                                     files={name: sha(run / name) for name in FILES}))
     print(f"Prepared {run}; no NPU work started")
@@ -271,18 +262,17 @@ def rank_worker(local_rank, run, package, out):
     # READY verifies eight different boot IDs before these contiguous rank groups are used.
     rank_hosts = [r // LOCAL for r in range(world)]
     model = dict(hidden=5120, intermediate_hidden=2304, num_experts=384, num_topk=6, num_shared_experts=1)
-    union_sync = cfg.get("union_sync")
-    union = dict(union_sync=union_sync, union_port_ids=cfg["union_port_ids"]) if union_sync else {}
+    need(cfg.get("union_sync") is None, "This runner requires a V0 manifest")
     try:
         with torch.inference_mode():
-            base = ds.SymmBuffer(group, num_max_tokens_per_rank=1024, **model, **union)
+            base = ds.SymmBuffer(group, num_max_tokens_per_rank=1024, **model)
             timer = allocate_timer(base.buffer.device)
             case = MegaMoECase(group, num_max_tokens_per_rank=1024, activation_clamp=10.0,
                                with_baseline=False, base=base, **model)
             for bs, routing in MATRIX:
                 dest = out / case_name(bs, routing)
                 if rank == 0:
-                    print(f"{dest.name}: union_sync={union_sync or 'off'}, warmup={WARMUP}, "
+                    print(f"{dest.name}: Combine=URMA V0, warmup={WARMUP}, "
                           f"perf={SAMPLES} timer-off, single v8 trace after perf",
                           flush=True)
                 profile = dest / f"profile_{rank:04d}"
@@ -300,17 +290,17 @@ def rank_worker(local_rank, run, package, out):
                 expected_rows = int(expected[rank].item())
                 stats = torch.zeros(local_experts, dtype=torch.int32, device=case.y.device)
 
-                case.run_fused(low_latency=True, cumulative_local_expert_recv_stats=stats)
+                case.run_fused(low_latency=False, cumulative_local_expert_recv_stats=stats)
                 torch.npu.synchronize()
                 before = case.y.view(torch.int16).cpu().clone()
                 expected_counts = stats.cpu().tolist()
-                print(f"Rank {rank}: MTE reference ready; preparing CTP channels", flush=True)
+                print(f"Rank {rank}: MTE reference ready", flush=True)
                 ctp_rows = base.prepare_combine_urma(rank_hosts)
                 if local_rank == 0:
                     ds._C.set_dry_run(True)
                     try:
-                        case.run_fused(low_latency=True, combine_urma=True)
-                        case.run_fused(low_latency=True, timer=timer, combine_urma=True)
+                        case.run_fused(low_latency=True)
+                        case.run_fused(low_latency=True, timer=timer)
                     finally:
                         ds._C.set_dry_run(False)
                 torch.npu.synchronize()
@@ -318,7 +308,7 @@ def rank_worker(local_rank, run, package, out):
                 print(f"Rank {rank}: starting URMA correctness", flush=True)
                 stats.zero_()
                 ctp_rows.fill_(-1)
-                case.run_fused(low_latency=True, combine_urma=True, cumulative_local_expert_recv_stats=stats)
+                case.run_fused(low_latency=True, cumulative_local_expert_recv_stats=stats)
                 torch.npu.synchronize()
                 rows_by_owner = ctp_rows.cpu().tolist()
                 counts = stats.cpu().tolist()
@@ -333,7 +323,7 @@ def rank_worker(local_rank, run, package, out):
                           ctp_rows=rows_by_owner, expected_ctp_rows=expected_rows, ctp_bytes=expected_rows * ROW_BYTES))
                 dist.barrier()
                 for _ in range(WARMUP):
-                    case.run_fused(low_latency=True, combine_urma=True)
+                    case.run_fused(low_latency=True)
                 torch.npu.synchronize()
                 dist.barrier()
                 with profiler.profile(
@@ -346,7 +336,7 @@ def rank_worker(local_rank, run, package, out):
                 ) as ctx:
                     dist.barrier()
                     for _ in range(SAMPLES):
-                        case.run_fused(low_latency=True, combine_urma=True)
+                        case.run_fused(low_latency=True)
                     torch.npu.synchronize()
                     dist.barrier()
                     ctx.step()
@@ -355,15 +345,15 @@ def rank_worker(local_rank, run, package, out):
                 torch.npu.synchronize()
                 dist.barrier()
                 for _ in range(TRACE_LEAD_IN):
-                    case.run_fused(low_latency=True, combine_urma=True)
-                case.run_fused(low_latency=True, timer=timer, combine_urma=True)
+                    case.run_fused(low_latency=True)
+                case.run_fused(low_latency=True, timer=timer)
                 torch.npu.synchronize()
                 need(torch.isfinite(case.y).all().item() and
                      torch.equal(before, case.y.view(torch.int16).cpu()),
                      f"{dest.name}: rank {rank} timer output differed or was nonfinite")
                 count = export_trace(timer.cpu().numpy(), dest, rank=rank)
                 save(dest / f"rank{rank:04d}_perf.json", dict(rank=rank, commit=cfg["commit"],
-                     bs=bs, routing=routing, backend="urma", union_sync=union_sync, timer=False, duration_us=samples,
+                     bs=bs, routing=routing, backend="urma", union_sync=None, timer=False, duration_us=samples,
                      trace_round=TRACE_ROUND, trace_lead_in=TRACE_LEAD_IN,
                      trace_events=count, warmup_output_matches_timer=True))
                 dist.barrier()
@@ -446,9 +436,6 @@ def main():
     init.add_argument("--wheel", type=Path, required=True)
     init.add_argument("--port", type=int, required=True)
     init.add_argument("--timeout", type=int, default=2400)
-    init.add_argument("--union-sync", choices=("v2", "v3", "v4", "v5"), help="POD Union 4x4 execution mode")
-    init.add_argument("--union-port-order", type=int, nargs=NODES, metavar="PORT_ID",
-                      help="eight physical Union port IDs in --hosts order")
     launch.add_argument("node", type=int, choices=range(NODES))
     launch.add_argument("--python", type=Path, required=True)
     launch.add_argument("--local-root", type=Path, required=True)

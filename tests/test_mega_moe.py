@@ -12,7 +12,6 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
-from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
@@ -116,7 +115,6 @@ class MegaMoECase:
                  out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
-        self.combine_urma = False
         self.clock_align = None
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
@@ -185,15 +183,11 @@ class MegaMoECase:
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
-                  combine_urma=None, before_launch=None):
-        if combine_urma is None:
-            combine_urma = self.combine_urma
-        if combine_urma and low_latency is None:
-            low_latency = True
+                  before_launch=None):
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
+                                      low_latency, timer, before_launch=aligned_launch)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
@@ -204,7 +198,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, before_launch=before_launch)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -260,11 +254,28 @@ def check_rms_api(case):
                 case.y, case.transformed_l1_weights, case.transformed_l2_weights, case.buffer,
                 shared_l1_weights=case.transformed_shared_l1_weights,
                 shared_l2_weights=case.transformed_shared_l2_weights,
-                rms_weight=rms_weight, rms_eps=rms_eps, low_latency=True if case.combine_urma else None)
+                rms_weight=rms_weight, rms_eps=rms_eps)
         except RuntimeError as error:
             assert name in str(error), str(error)
         else:
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
+
+
+def expert_receive_counts(case):
+    buffer = case.buffer
+    topk_idx = case.topk_idx.cpu().flatten()
+    topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < buffer.num_experts)]
+    counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=case.y.device, dtype=torch.int32)
+    dist.all_reduce(counts, group=buffer.group)
+    return counts.reshape(buffer.group.size(), -1)
+
+
+def check_block0_inbox_routes(case):
+    counts = expert_receive_counts(case)
+    rows = counts[:, 0].cpu().tolist()
+    if any(count > 256 for count in rows):
+        raise ValueError(f'--block0-mte-inbox requires at most 256 rows per destination expert 0, got {rows}')
+    return counts
 
 
 def check_correctness(case, num_runs, low_latency=None):
@@ -276,6 +287,7 @@ def check_correctness(case, num_runs, low_latency=None):
         # Alternate inputs, ending on the original seed for benchmarking
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
+        validated_counts = check_block0_inbox_routes(case) if getattr(buffer, '_block0_mte_inbox', False) else None
         case.y.fill_(float('nan'))
         output = case.run_fused(stats, low_latency=low_latency)
         if seed_offset not in references:
@@ -283,7 +295,8 @@ def check_correctness(case, num_runs, low_latency=None):
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
-            if low_latency is None and not case.combine_urma and seed_offset == 0:
+            if (low_latency is None and validated_counts is None
+                    and buffer.group.size() in (8, 16, 32, 64) and seed_offset == 0):
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
@@ -299,11 +312,8 @@ def check_correctness(case, num_runs, low_latency=None):
                 check_output(output, case.run_baseline(synchronize_compile=True), case.rms_weight, case.rms_eps)
 
             # Count routed selections independently, including duplicates
-            topk_idx = case.topk_idx.cpu().flatten()
-            topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < buffer.num_experts)]
-            recv_counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=output.device, dtype=torch.int32)
-            dist.all_reduce(recv_counts, group=buffer.group)
-            recv_counts = recv_counts.reshape(buffer.group.size(), -1)[buffer.group.rank()]
+            recv_counts = validated_counts if validated_counts is not None else expert_receive_counts(case)
+            recv_counts = recv_counts[buffer.group.rank()]
             references[seed_offset] = output.view(torch.int16).clone(), recv_counts
 
         expected_bits, recv_counts = references[seed_offset]
@@ -370,39 +380,20 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
-
-    def select_policy(config):
-        (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
-        return select_pod_union_flash_policy(
-            tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
-            intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+    block0_inbox = getattr(args, 'block0_mte_inbox', False)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared, 0, block0_inbox)[0]
         return num_bytes, capacity, experts, topk, shared
 
-    policies = {config: select_policy(config) for config in args.configs}
-    rank_hosts = [r // args.num_processes for r in range(num_ranks)]
-    bases = {}
-    # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
-    for union_sync in (None, 'v5'):
-        layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
-        if not layout_configs:
-            continue
-        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(layout_configs, key=buffer_key)
-        base = deep_gemm.SymmBuffer(
-            group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
-            num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
-        if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
-        bases[union_sync] = base
-    timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
+    (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
+    base = deep_gemm.SymmBuffer(
+        group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
+        num_shared_experts=shared, block0_mte_inbox=block0_inbox)
+    timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -410,21 +401,18 @@ def test(local_rank, args):
         (hidden, intermediate_hidden), num_experts, num_topk, shared, capacity, clamp = model
         configs = list(configs)
         num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
-        initial_config = max(configs, key=buffer_key)
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
-                           base=bases[policies[initial_config].union_sync], routing=args.routing,
+                           base=base, routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(config):
             num_tokens = config[3]
-            policy = policies[config]
             case.buffer.destroy()
-            case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=bases[policy.union_sync])
+                hidden, intermediate_hidden, num_shared_experts=shared, base=base)
             case.create_inputs(num_tokens)
 
         try:
@@ -439,8 +427,8 @@ def test(local_rank, args):
                         case.run_fused(low_latency=args.low_latency, timer=timer)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
-                    if (not args.skip_correctness and args.low_latency is None
-                            and not case.combine_urma and config[3] <= 4096):
+                    if (not block0_inbox and not args.skip_correctness and args.low_latency is None
+                            and num_ranks in (8, 16, 32, 64) and config[3] <= 4096):
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
             finally:
@@ -454,8 +442,10 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
+                if block0_inbox:
+                    check_block0_inbox_routes(case)
                 if local_rank == 0:
-                    print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
+                    print(f'{config} | low_latency={args.low_latency} | ', end='', flush=True)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -511,8 +501,7 @@ def test(local_rank, args):
             del case
             # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
             torch.npu.empty_cache()
-    for base in bases.values():
-        base.destroy()
+    base.destroy()
     dist.destroy_process_group()
 
 
@@ -541,8 +530,8 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--block0-mte-inbox', action='store_true',
+                        help='Use exact MTE prewrites for block 0 after checking destination expert-0 route counts')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
@@ -569,6 +558,8 @@ if __name__ == '__main__':
         parser.error('--profile-timer requires profiling (omit --skip-prof)')
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
+    if args.block0_mte_inbox and args.low_latency == '0':
+        parser.error('--block0-mte-inbox requires the low-latency path')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
