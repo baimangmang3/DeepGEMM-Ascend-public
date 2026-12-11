@@ -903,10 +903,6 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         });
         timer.end(AIV_FINAL_REDUCE_POLL);
 
-        // Ordinary Combine uses bank 0. Overlap dirty bank 1 reset with the cross-rank wait.
-        if (previous_combine & layout::RetiredState::kBank1)
-            reset_previous_combine_bank<kWorkspace>(buffer, aiv_idx, previous_combine);
-
         // Empty ranks also wait for peer writes before the next invocation reuses scratch
         timer.start(AIV_FINAL_CROSS_RANK_WAIT);
         for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
@@ -2319,7 +2315,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     // Both AIVs own round-robin tokens and reduce as their producers finish
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     // A normal call leaves bank 1 clean. The next low-latency call starts there.
-    const uint64_t previous_combine = (kSentinel or subblock_idx == 0) ?
+    const uint64_t previous_combine = kSentinel ?
         asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->combine_state) : 0ull;
     const uint64_t active_bank = kSentinel and (previous_combine & layout::RetiredState::kBank1) == 0 ? 1ull : 0ull;
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
@@ -2389,7 +2385,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     timer.start(AIV_OUTPUT_SYNC);
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    if (kSentinel or ((previous_combine & layout::RetiredState::kBank1) and static_cast<uint32_t>(previous_combine) != 0))
+    if constexpr (kSentinel)
         asc_sync_data_barrier(DSB_DDR);
     timer.end(AIV_OUTPUT_SYNC);
     timer.end(KERNEL_TIMING_IDX);
