@@ -205,6 +205,12 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
             asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
+#if DEEP_GEMM_SOFT_CLAMP
+            // Match the model's BF16 activation boundary before weighting and MX quantization.
+            vector_bfloat16_t rounded;
+            asc_float2bfloat16_rn(rounded, value[pair_idx], pair_mask_b32, ASC_POSITION_EVEN);
+            asc_bfloat162float(value[pair_idx], rounded, pair_mask_b32, ASC_POSITION_EVEN);
+#endif
             if constexpr (kApplyRouteWeight)
                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
         }
