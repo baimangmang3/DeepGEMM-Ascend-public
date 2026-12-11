@@ -2193,7 +2193,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
     });
-    asc_sync_data_barrier(DSB_DDR);
 #else
     if constexpr (kSentinel) {
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
@@ -2225,8 +2224,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return epi.phase == sched::BlockPhase::kDone;
     });
-    if constexpr (kSentinel)
-        asc_sync_data_barrier(DSB_DDR);
 #endif
 }
 
