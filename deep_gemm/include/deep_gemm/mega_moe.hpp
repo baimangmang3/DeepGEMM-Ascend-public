@@ -120,7 +120,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
-constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
+constexpr PipeEvent<PIPE_V, PIPE_S> kTailProbeChecked{4};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 constexpr uint32_t kCombinePendingWindow = 16;
@@ -178,7 +178,7 @@ __aicore__ constexpr uint32_t combine_meta_row_bytes() {
 
 template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t combine_tail_probe_row_bytes() {
-    return kWorkspace.config.num_topk * kDataBlockBytes;
+    return kCoarseSlotBytes<kWorkspace.config.num_topk>;
 }
 
 template <const auto& kWorkspace>
@@ -194,7 +194,9 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
         constexpr uint32_t kEnd = UBSizeBytes;
         constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(kBase, kEnd).size_per_stage();
         constexpr uint32_t kFit = (kStageBytes and kBase < kEnd) ? (kEnd - kBase) / kStageBytes : 0;
-        return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
+        constexpr uint32_t kOwnedTokens = ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs);
+        constexpr uint32_t kStages = kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
+        return kOwnedTokens < kStages ? kOwnedTokens : kStages;
     } else {
         constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes;
         constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
@@ -354,9 +356,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             uint32_t ring_head = 0, ring_tail = 0, ring_count = 0;
             uint32_t in_ring_mask = 0;
 
-            // Batched 2D MTE2 tail-flag probe: pulls all 6 routes' 32B tail flags for every pending token in one MTE2 burst + single wait.
+            // Each route contributes one u16 from its final marked block. Route rows remain strided in GM.
             const auto probe_pending_tails = [&](uint32_t begin_idx) __aicore__ {
                 uint32_t probe_mask = 0;
+                bool has_masked_routes = false;
                 for (uint32_t idx = begin_idx; idx < pending.count; ++ idx) {
                     const auto& item = pending.items[idx];
                     if (item.tok == ~0u or ((in_ring_mask >> idx) & 1u) != 0 or item.tail_pending == 0)
@@ -364,25 +367,35 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     const auto tail_src = reinterpret_cast<__gm__ uint8_t*>(
                         combine_input + kConfig.get_combine_m_idx(0, item.tok) * kConfig.hidden + kConfig.hidden) - kDataBlockBytes;
                     asc_copy_gm2ub_align(ub_tail_probe + idx * kTailProbeRowBytes, tail_src,
-                                         kConfig.num_topk, kDataBlockBytes, 0, 0, false,
-                                         asc_load_l2_cache_mode::NOTALLOC_KEEP,
-                                         kRouteStrideBytes, kDataBlockBytes);
+                                         kConfig.num_topk, sizeof(uint16_t), 0, 0, false,
+                                         asc_load_l2_cache_mode::NOTALLOC_KEEP, kRouteStrideBytes, sizeof(uint16_t));
                     probe_mask |= 1u << idx;
+                    has_masked_routes |= (item.valid & kRoutedMask) != kRoutedMask;
                 }
                 if (probe_mask == 0)
                     return;
-                notify<PIPE_MTE2, PIPE_S>(kTailProbeFull);
-                wait<PIPE_MTE2, PIPE_S>(kTailProbeFull);
-                for (uint32_t m_idx = probe_mask; m_idx != 0; m_idx &= m_idx - 1u) {
-                    const uint32_t idx = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m_idx)));
-                    auto& item = pending.items[idx];
-                    const auto probe_u64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_tail_probe + idx * kTailProbeRowBytes);
-                    constexpr uint32_t kU64PerBlock = kDataBlockBytes / sizeof(uint64_t);
-                    for (uint32_t m = item.tail_pending; m != 0; m &= m - 1u) {
-                        const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
-                        if (probe_u64[i * kU64PerBlock + (kU64PerBlock - 1)] != layout::kCombineSentinelU64)
-                            item.tail_pending &= ~(1u << i);
-                    }
+
+                // Per-stage status occupies the first 32B. Route masks and the VF result share the following space.
+                using route_mask_t = std::conditional_t<kTailProbeRowBytes == kDataBlockBytes, uint16_t, uint32_t>;
+                static_assert(kPreloadStages * sizeof(uint16_t) <= kDataBlockBytes);
+                static_assert(kDataBlockBytes + aligned(kCombinePendingWindow * uint32_t{sizeof(route_mask_t)}, kDataBlockBytes) <= kSentinelStatusBytes);
+                const auto results = reinterpret_cast<__ubuf__ uint32_t*>(ub_sentinel_status + kDataBlockBytes / sizeof(uint16_t));
+                if (has_masked_routes) {
+                    const auto masks = reinterpret_cast<__ubuf__ route_mask_t*>(results);
+                    for (uint32_t idx = 0; idx < pending.count; ++ idx)
+                        masks[idx] = pending.items[idx].valid & kRoutedMask;
+                    asc_sync_data_barrier(DSB_UB);
+                }
+                notify<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                wait<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                vf_check_coarse_sentinel_u16<kConfig.num_topk>(reinterpret_cast<__ubuf__ uint16_t*>(ub_tail_probe),
+                                                                pending.count, results, has_masked_routes);
+                notify<PIPE_V, PIPE_S>(kTailProbeChecked);
+                wait<PIPE_V, PIPE_S>(kTailProbeChecked);
+                const uint32_t ready = *reinterpret_cast<volatile __ubuf__ uint32_t*>(results) & probe_mask;
+                for (uint32_t bits = ready; bits; bits &= bits - 1u) {
+                    const uint32_t idx = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(bits)));
+                    pending.items[idx].tail_pending = 0;
                 }
             };
             probe_pending_tails(0);
@@ -479,6 +492,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             while (ring_count < kPreloadStages and issue_one()) {}
             const auto sentinel_status = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
             uint32_t retired_this_call = 0;
+            bool missed = false;
             while (ring_count > 0) {
                 const uint32_t idx = ring_item[ring_head];
                 const uint32_t s = ring_stage[ring_head];
@@ -502,7 +516,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                     item.tok = ~0u;
                     -- state.num_remaining_tokens;
-                    if (++ pending.streak >= kPreloadStages)
+                    if (not missed and ++ pending.streak >= kPreloadStages)
                         pending.speculative = true;
                 } else {
                     // Mid-row tearing or not-yet-arrived speculative slot: return credit and fall back to tail probe.
@@ -510,9 +524,11 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     item.tail_pending = item.valid & kRoutedMask;
                     pending.speculative = false;
                     pending.streak = 0;
+                    missed = true;
                 }
                 ++ retired_this_call;
-                if (retired_this_call < kCombinePendingWindow) {
+                // After a miss, drain issued slots and return to the caller's completion poll.
+                if (not missed and retired_this_call < kCombinePendingWindow) {
                     while (ring_count < kPreloadStages and issue_one()) {}
                 }
             }
@@ -1600,7 +1616,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, aligned(ub_progress_delta.offset(1), static_cast<uint32_t>(layout::kNumBufferAlignmentBytes)));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");

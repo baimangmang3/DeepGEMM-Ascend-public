@@ -435,16 +435,75 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
     }
 }
 
+template <uint32_t kTopk>
+inline constexpr uint32_t kCoarseSlotBytes = aligned(kTopk * uint32_t{sizeof(uint16_t)}, kDataBlockBytes);
+
+// One unsigned maximum per 32B block detects 0xFFFF across all participating routes.
+template <uint32_t kTopk>
+__simd_vf__ inline void vf_check_coarse_sentinel_u16(__ubuf__ uint16_t* marks, uint32_t pending_count,
+                                                     __ubuf__ uint32_t* results, bool has_masked_pending) {
+    constexpr uint32_t kSlotLanes = kCoarseSlotBytes<kTopk> / sizeof(uint16_t);
+    constexpr uint32_t kVectorLanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    constexpr uint32_t kTokensPerVec = kVectorLanes / kSlotLanes;
+    constexpr uint32_t kWordBits = sizeof(uint32_t) * 8;
+    static_assert(layout::kCombineSentinelBF16 == UINT16_MAX);
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    uint32_t heads = kTokensPerVec;
+    const auto tokens = asc_update_mask_b16(heads);
+    vector_int16_t lanes;
+    vector_uint16_t routes, low_bits, ones, weights;
+    asc_arange(lanes, 0);
+    asc_duplicate_scalar(low_bits, uint16_t(kSlotLanes - 1));
+    asc_and(routes, reinterpret_cast<vector_uint16_t&>(lanes), low_bits, all);
+    vector_bool route_mask;
+    asc_lt_scalar(route_mask, routes, uint16_t(kTopk), all);
+    asc_duplicate_scalar(ones, uint16_t{1});
+    asc_shiftleft(weights, ones, lanes, tokens);
+
+    const auto all_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t lo, hi;
+    asc_duplicate_scalar(lo, 0u);
+    asc_duplicate_scalar(hi, 0u);
+    for (uint32_t base = 0; base < pending_count; base += kTokensPerVec) {
+        vector_uint16_t values, maxima;
+        asc_loadalign_postupdate(values, marks, kVectorLanes);
+        auto valid = route_mask;
+        if (has_masked_pending) {
+            // One packed route bit per u16 lane, widened by the predicate load.
+            valid = asc_loadalign_mask_upsample(results + base * kSlotLanes / kWordBits);
+        }
+        asc_reduce_max_datablock(maxima, values, valid);
+        if constexpr (kCoarseSlotBytes<kTopk> > kDataBlockBytes) {
+            vector_uint16_t even, odd;
+            asc_deintlv(even, odd, maxima, maxima);
+            asc_max(maxima, even, odd, tokens);
+        }
+        vector_bool ready;
+        vector_uint32_t bits;
+        asc_ne_scalar(ready, maxima, layout::kCombineSentinelBF16, tokens);
+        asc_and(ready, ready, tokens, all);
+        asc_reduce_sum(bits, weights, ready);
+        asc_shiftleft_scalar(bits, bits, base % kWordBits, all_b32);
+        if (base < kWordBits)
+            asc_or(lo, lo, bits, all_b32);
+        else
+            asc_or(hi, hi, bits, all_b32);
+    }
+    asc_storealign_1st(results, lo);
+    asc_storealign_1st(results, hi, int32_t{1});
+}
+
 // Fused BF16 combine reduce + sentinel check on routed rows [0..num_routed-1] followed by optional shared row.
-// When kCheck512BOnly is true (and 512B chunks arrive atomically), only the second 256B vector of each 512B chunk
-// (holding the 32B tail flag) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
-// Stores max_u16 across checked routed elements into status[status_idx] (0xFFFF iff any checked sentinel remains).
+// Inspects only the u16 at the start of the final 32B in each marked block (512B chunk or 128B L2 sector),
+// so non-mark lanes holding 0xFFFF never false-trigger.
 template <bool kHasShared, bool kCheck512BOnly = false, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                                    uint32_t num_routed, uint32_t num_channels,
                                                    __ubuf__ uint16_t* status, uint32_t status_idx) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
-    static_assert(not kCheck512BOnly or sizeof(vector_bfloat16_t) == 256);
+    static_assert(not kCheck512BOnly or layout::kNumBufferAlignmentBytes == 2 * sizeof(vector_bfloat16_t));
+    static_assert(sizeof(vector_bfloat16_t) % kL2SectorBytes == 0);
+    static_assert(layout::kCombineSentinelBF16 == UINT16_MAX);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
@@ -466,7 +525,19 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
                 inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
     }
     asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
-    asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
+    constexpr uint16_t kBlockLanes = (kCheck512BOnly ? sizeof(vector_uint16_t) : kL2SectorBytes) / sizeof(uint16_t);
+    constexpr uint16_t kMarkLane = kBlockLanes - kDataBlockBytes / sizeof(uint16_t);
+    vector_int16_t lanes;
+    asc_arange(lanes, 0);
+    auto& lane_indices = reinterpret_cast<vector_uint16_t&>(lanes);
+    if constexpr (not kCheck512BOnly) {
+        vector_uint16_t low_bits;
+        asc_duplicate_scalar(low_bits, uint16_t{kBlockLanes - 1});
+        asc_and(lane_indices, lane_indices, low_bits, mask_b16);
+    }
+    vector_bool mark;
+    asc_eq_scalar(mark, lane_indices, kMarkLane, mask_b16);
+    asc_reduce_max(sentinel_max0, sentinel_max0, mark);
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 
