@@ -219,3 +219,25 @@ If you use DeepGEMM-Ascend in your work, please cite:
   url       = {https://github.com/deepseek-ai/DeepGEMM-Ascend}
 }
 ```
+
+### EP64 BS256 balanced URMA descriptor A/B
+
+This test uses eight hosts with eight Ascend 950 devices each. Install the same wheel on all hosts
+and select CANN 9.3.0. Set a common master address, the correct data interfaces, and a shared output path.
+Set NODE_RANK to 0 through 7 in physical host order. Run the commands on every host in sequence.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+MASTER_PORT=29981 python3 tests/run_ep64_m128_packed_urma_ab.py \
+  --node-rank "$NODE_RANK" --output "$RUN_ROOT/smoke" --smoke packed-urma
+MASTER_PORT=29982 python3 tests/run_ep64_m128_packed_urma_ab.py \
+  --node-rank "$NODE_RANK" --output "$RUN_ROOT/ab" --samples 15 --warmups 10
+```
+
+The runner tests both orders and checks BF16 output, expert receive counts and URMA writeback rows
+on each timed forward. The summary reports P50 and P95 of the per-forward maximum across 64 ranks.
+The output also contains per-forward measurements and each arm's slowest v4 timer capture.
+
+To opt in outside the runner, set `DG_M128_PACKED_URMA_PEERS=1` before `prepare_combine_urma`
+on the EP64 V5 M128 path. Channel preparation packs the static peer data once. Each forward reads
+the current SQ and CQ positions.
