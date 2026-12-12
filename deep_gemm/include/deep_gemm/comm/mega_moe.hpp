@@ -156,12 +156,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
-    if constexpr (kLowLatency) {
-        if (thread_idx == 0)
-            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
-        asc_syncthreads();
-    }
-    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    if (thread_idx == 0)
+        ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+    asc_syncthreads();
+    const uint64_t meta_bank = ub_meta_bank[0];
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -187,8 +185,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-            // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
-            // (epoch & 1), so steady-state metadata_reusable=true needs zero cross-rank peer-epoch polling.
+            // expert_recv_count and fast_src_metadata are double-buffered by (epoch & 1) across all modes, while
+            // combine_input is single-bank with consume-then-reset retired before the next call sends counts.
+            // Steady-state metadata_reusable=true therefore needs zero cross-rank peer-epoch polling.
             for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
