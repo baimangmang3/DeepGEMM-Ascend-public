@@ -124,14 +124,6 @@ struct Jetty {
                           asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             notify<PIPE_MTE2, PIPE_S>(kJettyCacheLoad);
         }
-        // Initialize each reusable NOP template once (overlapped with MTE2 cache DMA on warm rounds).
-        for (uint32_t stage_idx = 0; stage_idx < kNumWQEStages; ++ stage_idx) {
-            const auto nop = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
-            nop[0] = kNopHeader | (5ULL << 16) | (1ULL << 19) | (1ULL << 21);
-            #pragma unroll
-            for (uint32_t word_idx = 1; word_idx < kNumWQEBBBytes / sizeof(uint64_t); ++ word_idx)
-                nop[word_idx] = 0;
-        }
         if (cache_hit) {
             wait<PIPE_MTE2, PIPE_S>(kJettyCacheLoad);
             const auto packed_head = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(state->sq_head));
@@ -250,10 +242,16 @@ struct Jetty {
             return head;
         // One NOP fences prior WRITEs and requests completion.
         assert(head - state->start_head < state->sq_depth);
-        const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
-        const uint64_t position_mask = (1ULL << 31) | (state->sq_depth - 1);
+        assert(num_written_wqes < kNumWQEPerStage and not has_nop);
+        const auto wqe = wqe_stages +
+            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) *
+            kNumWQEBBBytes / sizeof(uint64_t);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
-        wqe[0] = (wqe[0] & ~position_mask) | owner | (head & (state->sq_depth - 1));
+        wqe[0] = kNopHeader | (5ULL << 16) | (1ULL << 19) | (1ULL << 21) |
+                 owner | (head & (state->sq_depth - 1));
+        #pragma unroll
+        for (uint32_t word_idx = 1; word_idx < kNumWQEBBBytes / sizeof(uint64_t); ++ word_idx)
+            wqe[word_idx] = 0;
         has_nop = true;
         return head + 1;
     }
@@ -268,7 +266,7 @@ struct Jetty {
         ++state->completions;
     }
 
-    // Copy WRITEs across at most one SQ wrap, then copy the optional NOP separately.
+    // Copy the staged WRITEs and optional NOP together, splitting only at SQ wrap.
     __aicore__ void flush_stage() {
         const uint32_t num_wqes = num_written_wqes + has_nop;
         if (num_wqes == 0) {
@@ -280,23 +278,15 @@ struct Jetty {
         const auto src = reinterpret_cast<__ubuf__ uint8_t*>(wqe_stages) +
                          static_cast<uint64_t>(stage_idx) * kNumWQEPerStage * kNumWQEBBBytes;
         asc_sync_data_barrier(DSB_UB);
-        if (num_written_wqes != 0) {
-            const uint32_t slot_idx = stage_head & (state->sq_depth - 1);
-            const uint32_t num_first_wqes = min(num_written_wqes, state->sq_depth - slot_idx);
-            const uint32_t num_first_bytes = num_first_wqes * kNumWQEBBBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(state->sq + static_cast<uint64_t>(slot_idx) * kNumWQEBBBytes),
-                                src, 1, num_first_bytes, static_cast<asc_store_l2_cache_mode>(12), num_first_bytes, num_first_bytes);
-            if (num_first_wqes < num_written_wqes) {
-                const uint32_t num_remaining_bytes = (num_written_wqes - num_first_wqes) * kNumWQEBBBytes;
-                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(state->sq), src + num_first_bytes,
-                                    1, num_remaining_bytes, static_cast<asc_store_l2_cache_mode>(12), num_remaining_bytes, num_remaining_bytes);
-            }
-        }
-        if (has_nop) {
-            const uint32_t slot_idx = (stage_head + num_written_wqes) & (state->sq_depth - 1);
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(state->sq + static_cast<uint64_t>(slot_idx) * kNumWQEBBBytes),
-                                src + (kNumWQEPerStage - 1) * kNumWQEBBBytes, 1, kNumWQEBBBytes,
-                                static_cast<asc_store_l2_cache_mode>(12), kNumWQEBBBytes, kNumWQEBBBytes);
+        const uint32_t slot_idx = stage_head & (state->sq_depth - 1);
+        const uint32_t num_first_wqes = min(num_wqes, state->sq_depth - slot_idx);
+        const uint32_t num_first_bytes = num_first_wqes * kNumWQEBBBytes;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(state->sq + static_cast<uint64_t>(slot_idx) * kNumWQEBBBytes),
+                            src, 1, num_first_bytes, static_cast<asc_store_l2_cache_mode>(12), num_first_bytes, num_first_bytes);
+        if (num_first_wqes < num_wqes) {
+            const uint32_t num_remaining_bytes = (num_wqes - num_first_wqes) * kNumWQEBBBytes;
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(state->sq), src + num_first_bytes,
+                                1, num_remaining_bytes, static_cast<asc_store_l2_cache_mode>(12), num_remaining_bytes, num_remaining_bytes);
         }
         notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
         stage_idx = (stage_idx + 1) % kNumWQEStages;
@@ -304,7 +294,7 @@ struct Jetty {
         has_nop = false;
     }
 
-    // Consume the NOP already prepared by pull; the caller commits this ready prefix
+    // Account for the staged NOP before committing the ready prefix.
     __aicore__ void advance_checkpoint() {
         state->head += kNumRanks == 1 ? 0 : 1;
         ++ state->completions;
