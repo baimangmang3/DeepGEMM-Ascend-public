@@ -230,7 +230,10 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, prev_tokens;
+    static constexpr uint64_t kBank1 = 1ull << 32;
+    static constexpr uint64_t kNormalCombine = 1ull << 33;
+
+    uint64_t epoch, num_experts, metadata_end, combine_state;
 };
 
 struct CombineGeometry {
@@ -282,11 +285,6 @@ public:
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
-    // Payload doubles as a readiness flag. Keep both banks outside the
-    // shape-dependent scratch that target and draft views may overwrite.
-    CombineGeometry combine_geometry;
-    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
-    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
 
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
@@ -305,6 +303,11 @@ public:
         .num_issued_gemms = {next_offset, kNumAICores},
         .metadata_ready = {next_offset, kNumAICores},
     };
+    // Payload doubles as a readiness flag. Keep both banks outside the
+    // shape-dependent scratch that target and draft views may overwrite.
+    CombineGeometry combine_geometry;
+    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
+    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
