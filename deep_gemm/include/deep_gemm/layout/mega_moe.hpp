@@ -174,6 +174,10 @@ struct Config {
         return slot_idx * num_max_tokens_per_rank + token_idx;
     }
 
+    constexpr __aicore__ uint64_t get_combine_bank_elems() const {
+        return static_cast<uint64_t>(num_topk) * num_max_tokens_per_rank * hidden;
+    }
+
     template <bool kLowLatency>
     constexpr __aicore__ uint32_t get_combine_window_end(uint32_t block, uint32_t total_blocks, uint32_t phase0_blocks) const {
         const uint32_t end = aligned(block + 1, kNumCompletionMBlocks);
@@ -230,15 +234,7 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, prev_tokens;
-};
-
-struct CombineGeometry {
-    uint32_t topk, tokens, hidden;
-
-    constexpr __aicore__ uint64_t bank_elems() const {
-        return static_cast<uint64_t>(topk) * tokens * hidden;
-    }
+    uint64_t epoch, num_experts, metadata_end, reserved;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -269,6 +265,7 @@ public:
 
     Config config;
     uint32_t num_max_progress_blocks;
+    uint64_t combine_bank_elems;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -276,17 +273,15 @@ public:
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
-    // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
+    // Double-buffered by (epoch & 1) across all modes so metadata_reusable=true stays race-free across mode switches.
     Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
-    // Payload doubles as a readiness flag. Keep both banks outside the
-    // shape-dependent scratch that target and draft views may overwrite.
-    CombineGeometry combine_geometry;
-    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
-    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+    // Single persistent BF16 combine buffer anchored before shape-dependent scratch.
+    // Each call consumes its routed rows and immediately rearms them to 512B 0xFFFF sentinels before exit.
+    Buffer<bf16_t> combine_input{next_offset, combine_bank_elems, kNumBufferAlignmentBytes};
 
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
@@ -358,9 +353,10 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, CombineGeometry reserve = {}):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
-        combine_geometry(reserve.topk ? reserve : CombineGeometry{config.num_topk, config.num_max_tokens_per_rank, config.hidden}) {}
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, uint64_t combine_bank_elems = 0):
+        config(config),
+        num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        combine_bank_elems(combine_bank_elems ? combine_bank_elems : config.get_combine_bank_elems()) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout
