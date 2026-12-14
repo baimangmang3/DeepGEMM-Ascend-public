@@ -42,9 +42,18 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Use URMA from half an M tile, where staging hides descriptor setup.
+    // All EP8 receivers validate every sector, including when ranks choose different send paths.
+    const bool mapped_ep8 = is_low_latency && config.a8w4_ep8() &&
+                            args.num_tokens < mega_moe::layout::BLOCK_M / 2;
+    // A single wave fits on the 32 AIV0 lanes, independent of the reserved capacity.
+    const bool ep8_one_wave = mapped_ep8 && args.num_tokens <= kNumAICores;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_MAPPED_EP8 {}
+#define DEEP_GEMM_EP8_ONE_WAVE {}
+#define DEEP_GEMM_EP8_SHORT_REDUCE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -52,7 +61,8 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency && !mapped_ep8 ? 1 : 0, mapped_ep8 ? 1 : 0, ep8_one_wave ? 1 : 0,
+        is_low_latency && config.a8w4_ep8() && args.num_tokens <= mega_moe::layout::BLOCK_M / 2 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

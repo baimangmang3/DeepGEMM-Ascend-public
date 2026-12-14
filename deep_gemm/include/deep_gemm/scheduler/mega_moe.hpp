@@ -55,7 +55,16 @@ struct ExpertCursor {
                 last_src_rank = first_src_rank + kGroupRanks - 1;
                 src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
             }
-            num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
+            if constexpr (kLowLatency && kConfig.compact_experts()) {
+                // During early Dispatch other experts may still be publishing.
+                // Only cache the descriptors after the full metadata fence.
+                if (expert_m_begin != nullptr && check_metadata)
+                    num_expert_tokens = asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask;
+                else
+                    num_expert_tokens = kWorkspace.expert_src_m_stride.get_ptr(buffer)[local_expert_idx] >> 16;
+            } else {
+                num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
+            }
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
             pool_block_end += num_expert_m_blocks;
         }
@@ -154,6 +163,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 continue;
             }
         }
+        // Keep Linear2 overlapped with later Linear1 waves on multi-wave batches.
+        const bool issue_all_linear1 = kLowLatency && kConfig.ep8_one_wave() && kConfig.num_shared_experts == 1 &&
+            num_routed_m_blocks <= kConfig.get_num_ring_blocks();
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
@@ -171,11 +183,40 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
                 is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
             }
+            // The last short wave of Linear1 gates the last Linear2 task on
+            // many cores. Issue it first while all routed inputs fit the ring.
+            if (issue_all_linear1)
+                is_linear1 = l1_base < num_l1_tasks;
+            if constexpr (kLowLatency && kConfig.a8w4_ep8() && !kConfig.ep8_one_wave() &&
+                          kConfig.num_shared_experts == 1 && num_local_n_blocks[0] <= 2 * kNumAICoresPerDomain) {
+                if (num_shared_m_blocks == 1 && num_routed_m_blocks <= kConfig.get_num_ring_blocks()) {
+                    // Advance only tiles from the first routed M block. Two
+                    // waves have issued all their GMM1 dependencies. The half
+                    // tile absorbs a wider lead than a full M tile on EP8.
+#if DEEP_GEMM_EP8_SHORT_REDUCE && DEEP_GEMM_COMBINE_URMA
+                    constexpr uint32_t kEarlyLanes = num_local_n_blocks[1] < 6 ? num_local_n_blocks[1] : 6u;
+#else
+                    constexpr uint32_t kEarlyLanes = 1u;
+#endif
+                    const uint32_t origin = (num_shared_l1_tasks + num_l1_tasks) % kNumAICoresPerDomain;
+                    const uint32_t lane = (local_core_idx + kNumAICoresPerDomain - origin) % kNumAICoresPerDomain;
+                    if (lane < kEarlyLanes && l2_base == 0 && l1_base == 2 * kNumAICoresPerDomain)
+                        is_linear1 = false;
+#if DEEP_GEMM_MAPPED_EP8
+                    // Lanes outside the first GMM2 block can finish the GMM1
+                    // tail early and release the last block's SwiGLU sooner.
+                    if (lane >= num_local_n_blocks[1])
+                        is_linear1 = l1_base < num_l1_tasks;
+#endif
+                }
+            }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
-        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+        // Start shared Linear2 on the cores left free by the partial Linear1 wave.
+        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0,
+            issue_all_linear1 ? num_shared_l1_tasks + num_l1_tasks : num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t local_task_idx = state.task_base[phase_idx] +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;

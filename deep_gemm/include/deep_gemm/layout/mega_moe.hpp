@@ -128,6 +128,31 @@ struct Config {
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
     constexpr __aicore__ uint32_t get_num_shared_linear1_n_blocks() const { return shared_intermediate_hidden / (BLOCK_N / 2); }
 
+    constexpr __aicore__ bool a8w4_ep8() const {
+        return !native_a4 && num_ranks == 8;
+    }
+
+    // JIT specializes on the local active row count, independent of the buffer capacity.
+    constexpr __aicore__ bool ep8_one_wave() const {
+#if defined(DEEP_GEMM_EP8_ONE_WAVE) && DEEP_GEMM_EP8_ONE_WAVE
+        return a8w4_ep8();
+#else
+        return false;
+#endif
+    }
+
+    constexpr __aicore__ bool stage_routes_in_ub() const {
+        return a8w4_ep8() && num_topk <= 8 && num_experts / num_ranks <= 8;
+    }
+
+    // Low-latency metadata caps each source at kNumFastSrcSlotsPerExpert,
+    // including duplicate routes. The sum and stride must both fit in 16 bits.
+    constexpr __aicore__ bool compact_experts() const {
+        return a8w4_ep8() &&
+               num_experts / num_ranks <= kDCacheLineBytes / sizeof(uint32_t) &&
+               num_ranks * kNumFastSrcSlotsPerExpert < 65535;
+    }
+
     // Reserve for the larger of normal (BLOCK_M) and low-latency (BLOCK_M / 2, T <= kNumFastSrcSlotsPerExpert)
     constexpr __aicore__ uint64_t get_num_max_m_blocks() const {
         const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
