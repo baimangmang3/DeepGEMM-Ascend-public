@@ -210,6 +210,10 @@ deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
 
 EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
+A8W4 低延迟路径在本地 BS128–512 采用连续返回行布局。跨机 WRITE 最多合并同一专家、目的 rank、M-block 内的四行 BF16 结果。BS128–256 每个 WQE 提交一次 doorbell，BS257–512 每两个 WQE 提交一次，完成边界提交尾批。A4W4 和范围外的 BS 使用逐行返回布局。同一次调用里实际 BS 不同的 rank 可以各自使用对应布局。
+
+验证合包收益时，在同一组设备和环境上用 `develop/main` 与本分支分别运行 `--LL 1 --bs 128 256 512`。两边使用相同 timer 模式、balanced 路由、注册容量和 rank 顺序，比较每轮最慢 rank 的整核耗时。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
