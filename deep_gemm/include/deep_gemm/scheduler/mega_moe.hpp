@@ -5,6 +5,19 @@
 
 namespace deep_gemm::mega_moe::sched {
 
+// Flash EP64 experiments. The host restricts the shape before JIT compilation.
+#if defined(DEEP_GEMM_EARLY_B0) && DEEP_GEMM_EARLY_B0
+constexpr bool kEarlyB0 = true;
+#else
+constexpr bool kEarlyB0 = false;
+#endif
+
+#if defined(DEEP_GEMM_STAGGER_EXPERTS) && DEEP_GEMM_STAGGER_EXPERTS
+constexpr bool kStagger = true;
+#else
+constexpr bool kStagger = false;
+#endif
+
 // kNone means no current task; kDone means the schedule is exhausted
 enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSharedLinear2, kDone};
 
@@ -15,7 +28,7 @@ struct LinearTaskState {
 };
 
 // Map logical M-blocks to nonempty local experts
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kRotate = kStagger>
 struct ExpertCursor {
     uint32_t pool_block_end = 0;  // Exclusive M-block end
     uint32_t rank_idx = 0;
@@ -38,7 +51,15 @@ struct ExpertCursor {
         }
         while (pool_block_idx >= pool_block_end) {
             const uint32_t next_visit = expert_visit + 1u;
-            const uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
+            uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
+            if constexpr (kRotate) {
+                static_assert(kLowLatency && kNumLocalExperts == 6 && kConfig.num_ranks == 64 &&
+                              kConfig.pod_union_sync == layout::PodUnionSync::kOff);
+                // Rotate physical experts, not logical pool blocks. Preserve the end
+                // sentinel when early Dispatch scans past the last empty expert.
+                if ((rank_idx & 1u) && next_visit < kNumLocalExperts)
+                    next_expert = next_visit < 3 ? next_visit + 3 : next_visit - 3;
+            }
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
             if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;
@@ -107,7 +128,7 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kAdvanceB0 = kEarlyB0>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
@@ -170,6 +191,16 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
                 is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                if constexpr (kAdvanceB0) {
+                    // Swap only B0 with the third routed GMM1 wave on its 10 lanes
+                    // per domain. B1 still needs the original lookahead.
+                    static_assert(kLowLatency && num_local_n_blocks[0] == 9 && num_local_n_blocks[1] == 10);
+                    const uint32_t origin = (num_shared_l1_tasks + num_l1_tasks) % kNumAICoresPerDomain;
+                    const uint32_t lane = (local_core_idx + kNumAICoresPerDomain - origin) % kNumAICoresPerDomain;
+                    if (num_shared_m_blocks == 1 && num_routed_m_blocks == 6 && l2_base == 0 &&
+                        l1_base == 2 * kNumAICoresPerDomain && lane < num_local_n_blocks[1])
+                        is_linear1 = false;
+                }
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

@@ -1963,8 +1963,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             if constexpr (kTimer) {
                 if (dispatch_rows != 0) {
+                    // Dispatch has no N dimension. In the EP64 experiment its
+                    // spare N tag records the physical expert (+1, 0 = absent).
                     timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows,
-                                   0, v4_mixed ? v4_pass : 0, dispatch_pairs);
+                                   sched::kEarlyB0 ? pull.expert.local_expert_idx + 1 : 0,
+                                   v4_mixed ? v4_pass : 0, dispatch_pairs);
                     dispatch_rows = dispatch_pairs = 0;
                 }
             }
@@ -2138,6 +2141,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t valid_m;
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
+#if DEEP_GEMM_PREPARE_WQE
+    static_assert(kLowLatency && DEEP_GEMM_COMBINE_URMA && !kConfig.native_a4 &&
+                  kConfig.pod_union_sync == layout::PodUnionSync::kOff);
+    static_assert(ceil_div(BLOCK_M, kNumAICores) <= 32 && ceil_div(BLOCK_M, kNumAICores) < kCombineWqeRows);
+    bool probed_block = false;
+    uint32_t prepared_rows = 0;
+#endif
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
@@ -2150,14 +2160,48 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
             if (jetty.num_written_wqes >= overlap_rows)
                 submit_urma();
+#if DEEP_GEMM_PREPARE_WQE
+            // The same AIV1 owns pull and push for a row. Its metadata stores
+            // precede pull progress. Probe only after this lane finished the pull.
+            // Reserve room for an entire batch; keep smaller queues on the normal path.
+            if (!probed_block && push.pool_block_idx < pull.pool_block_idx && !jetty.num_written_wqes &&
+                jetty_state->head - jetty_state->start_head + batch_rows + 4 < jetty_state->sq_depth &&
+                jetty_state->completions - jetty_state->completed + 1 < jetty_state->cq_depth) {
+                probed_block = true;
+                const uint32_t block = push.pool_block_idx;
+                push.valid_m = push.expert.advance_to(buffer, block);
+                const auto routes = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(block) * BLOCK_M);
+                const auto src = routed_output + kConfig.get_ring_m_idx(block) * kConfig.hidden;
+                uint32_t count = 0;
+                for (uint32_t row = core_idx; row < push.valid_m; row += kNumAICores) {
+                    const uint32_t route = asc_load_dev(routes + row);
+                    const uint32_t peer = route >> 24;
+                    if (!jetty.has_peer(peer))
+                        continue;
+                    // AIV1 reuses the otherwise AIV0-only prologue timer slot.
+                    TimerScope<kTimer> trace(timer, AIV_GMM2_PROLOGUE_ISSUE);
+                    if (count == 0)
+                        jetty.begin_stage(jetty_state->head);
+                    const uint64_t offset = kWorkspace.combine_input.offset +
+                        (active_bank_elems + static_cast<uint64_t>(route & 0x00ffffffu) * kConfig.hidden) * sizeof(bfloat16_t);
+                    jetty.prepare_write(count, jetty_state->head + count, peer, offset,
+                                        src + row * kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t));
+                    ++count;
+                    prepared_rows |= 1u << (row / kNumAICores);
+                }
+            }
+#endif
 #endif
             return;
         }
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx) {
-            uint32_t expert_m_begin;
-            push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
+            uint32_t expert_m_begin = 0;
+#if DEEP_GEMM_PREPARE_WQE
+            if (!probed_block)
+#endif
+                push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
             if (kConfig.pod_union_fixed_m and not lag_enabled) {
                 const auto rows = sched::get_pod_v4_rows(buffer, push.expert, expert_m_begin, push.valid_m, v4_group);
                 push.valid_m = rows.end;
@@ -2173,6 +2217,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
+#if DEEP_GEMM_PREPARE_WQE
+            // Only here, after kLinear2Ready, admit the prepared WRITEs in
+            // their original order. Local rows and batching are unchanged.
+            if (prepared_rows & (1u << (m_idx_in_block / kNumAICores))) {
+                if constexpr (kTimer)
+                    if (!jetty.num_written_wqes)
+                        send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
+                ++jetty.num_written_wqes;
+                ++jetty_state->head;
+                continue;
+            }
+#endif
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
@@ -2229,6 +2285,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
+#if DEEP_GEMM_PREPARE_WQE
+            probed_block = false;
+            prepared_rows = 0;
+#endif
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and

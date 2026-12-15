@@ -213,12 +213,15 @@ struct Jetty {
         has_nop = false;
     }
 
-    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+    // Fill a private UB descriptor only. The caller must acquire the stage
+    // first. No SQ head, submitted count, payload or doorbell is touched.
+    __aicore__ void prepare_write(uint32_t index, uint32_t head, uint32_t peer_idx, uint64_t dst_offset,
+                                 __gm__ const void* src, uint32_t num_bytes) {
         assert(peer_idx < kNumRanks and peer_idx != rank_idx);
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
         assert(dst_offset <= peer.size and num_bytes <= peer.size - dst_offset);
-        const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) * kNumWQEBBBytes / sizeof(uint64_t);
+        const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + index) * kNumWQEBBBytes / sizeof(uint64_t);
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
         wqe[0] = kWriteHeader | owner | slot_idx;
@@ -230,6 +233,10 @@ struct Jetty {
         wqe[5] = peer.base + dst_offset;
         wqe[6] = num_bytes;
         wqe[7] = reinterpret_cast<uint64_t>(src);
+    }
+
+    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+        prepare_write(num_written_wqes, head, peer_idx, dst_offset, src, num_bytes);
         ++ num_written_wqes;
         return head + 1;
     }
