@@ -42,9 +42,14 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Specialize on active rows. The buffer capacity may be much larger.
+    const uint32_t short_limit = is_low_latency && !config.native_a4 && args.num_tokens <= 128
+        ? (args.num_tokens <= 32 ? 32u : args.num_tokens <= 64 ? 64u : 128u) : 0u;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_MOE_SHORT_LIMIT {}
+#define DEEP_GEMM_MOE_MAPPED {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -52,7 +57,8 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0, short_limit,
+        is_low_latency && !config.native_a4 && args.num_tokens < mega_moe::layout::BLOCK_M / 2 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

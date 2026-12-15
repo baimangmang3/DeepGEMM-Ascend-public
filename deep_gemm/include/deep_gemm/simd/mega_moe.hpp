@@ -8,10 +8,9 @@
 namespace deep_gemm::mega_moe {
 
 // Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
-template <uint32_t kNumElements, uint32_t kNZVectorStride = 1>
+template <uint32_t kNumElements, uint32_t kNZVectorStride = 1, uint32_t kNumVectors = 8>
 __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;
-    constexpr uint32_t kNumVectors = 8;
     static_assert(kNumElements / 2 % (kNumVectors * kNumPackedBytesPerVector) == 0);
     const auto mask = asc_create_mask_b8(PAT_ALL);
     vector_int8_t shift_right, shift_left, fp8_mask;

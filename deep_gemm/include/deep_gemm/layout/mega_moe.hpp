@@ -8,6 +8,15 @@
 
 namespace deep_gemm::mega_moe::layout {
 
+// Zero for HT, native A4 and LL launches above 128 local input rows.
+#ifdef DEEP_GEMM_MOE_SHORT_LIMIT
+constexpr uint32_t kShortLimit = DEEP_GEMM_MOE_SHORT_LIMIT;
+#else
+constexpr uint32_t kShortLimit = 0;
+#endif
+constexpr bool kShortA8W4 = kShortLimit != 0;
+constexpr bool kOneWave = kShortLimit == 32;
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
@@ -39,6 +48,24 @@ constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExpe
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
 constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
 constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
+
+// Keep one atomic publication per producer. The compact count word uses
+// [31:26] arrivals, [25:13] routed rows, [12:0] M blocks. Capping each
+// producer at 128 preserves the exact rank-wide predicate sum(rows) < 128.
+struct RankCount {
+    static constexpr uint32_t kThreshold = 128;
+    static constexpr uint32_t kBits = 13;
+    static constexpr uint32_t kMask = (1u << kBits) - 1;
+    static constexpr uint32_t kArrival = 1u << (2 * kBits);
+    static_assert(kNumAICores * kThreshold <= kMask && kNumAICores < (1u << (32 - 2 * kBits)));
+
+    static constexpr __aicore__ uint32_t publish(uint32_t blocks, uint32_t rows) {
+        return kArrival + ((rows < kThreshold ? rows : kThreshold) << kBits) + blocks;
+    }
+    static constexpr __aicore__ bool short_rank(uint32_t word) {
+        return ((word >> kBits) & kMask) < kThreshold;
+    }
+};
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {

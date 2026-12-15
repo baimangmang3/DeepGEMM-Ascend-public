@@ -154,6 +154,10 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 continue;
             }
         }
+        // Keep Linear2 overlapped with later Linear1 waves on multi-wave batches.
+        const bool issue_all_linear1 = kLowLatency && layout::kOneWave && num_shared_tokens > 16 &&
+            !kConfig.pod_union_phases && !kConfig.pod_union_fixed_m && kConfig.num_shared_experts == 1 &&
+            num_routed_m_blocks <= kConfig.get_num_ring_blocks();
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
@@ -171,11 +175,32 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
                 is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
             }
+            // The last short wave of Linear1 gates the last Linear2 task on
+            // many cores. Issue it first while all routed inputs fit the ring.
+            if (issue_all_linear1)
+                is_linear1 = l1_base < num_l1_tasks;
+            if constexpr (kLowLatency && layout::kShortLimit == 64 &&
+                          !kConfig.pod_union_phases && !kConfig.pod_union_fixed_m && kConfig.num_shared_experts == 1 && num_local_n_blocks[0] <= 2 * kNumAICoresPerDomain) {
+                if (num_shared_m_blocks == 1 && num_routed_m_blocks <= kConfig.get_num_ring_blocks()) {
+                    // Only the first Linear2 lane may pass the last Linear1 wave.
+                    constexpr uint32_t kEarlyLanes = 1u;
+                    const uint32_t origin = (num_shared_l1_tasks + num_l1_tasks) % kNumAICoresPerDomain;
+                    const uint32_t lane = (local_core_idx + kNumAICoresPerDomain - origin) % kNumAICoresPerDomain;
+                    if (lane < kEarlyLanes && l2_base == 0 && l1_base == 2 * kNumAICoresPerDomain)
+                        is_linear1 = false;
+                    // Lanes outside the first GMM2 block can finish the GMM1
+                    // tail early and release the last block's SwiGLU sooner.
+                    if (lane >= num_local_n_blocks[1])
+                        is_linear1 = l1_base < num_l1_tasks;
+                }
+            }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
-        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+        // Start shared Linear2 on the cores left free by the partial Linear1 wave.
+        const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0,
+            issue_all_linear1 ? num_shared_l1_tasks + num_l1_tasks : num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t local_task_idx = state.task_base[phase_idx] +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
