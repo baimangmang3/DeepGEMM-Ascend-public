@@ -3,14 +3,22 @@
 import ast
 from collections import Counter
 from contextlib import redirect_stdout
+import importlib.util
 from io import StringIO
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal, Sequence
 import unittest
+from unittest.mock import Mock
 
 
 TEST_DIR = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location(
+    'pod_union_policy', TEST_DIR.parent / 'deep_gemm/mega/pod_union_policy.py')
+policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
+
 
 class FlashCombinePolicyTests(unittest.TestCase):
     def test_rank_topology(self):
@@ -24,6 +32,44 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)
         self.assertIsNone(rank_hosts(['local'] * 16))
         self.assertIsNone(rank_hosts([0] * 7 + [1] * 9))
+
+    def test_mte_reference_skips_urma_prepare(self):
+        path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        tree.body = [node for node in tree.body if getattr(node, 'name', '') in ('_urma_rank_hosts', 'SymmBuffer')]
+        group = Mock()
+        group.rank.return_value, group.size.return_value = 17, 32
+        hosts = [rank // 8 for rank in range(32)]
+        dist, torch, native = Mock(), Mock(dtype=object), Mock()
+
+        def gather_hosts(out, local, group):
+            out[:] = hosts
+
+        dist.all_gather_object.side_effect = gather_hosts
+        native.SymmBuffer.side_effect = lambda *args: Mock(buffer=SimpleNamespace(nbytes=1024))
+        native.get_symm_buffer_size_for_mega_moe.return_value = (1024, lambda handle: (object(),) * 15)
+        scope = dict(Counter=Counter, Path=Mock(), Literal=Literal, Sequence=Sequence, torch=torch, dist=dist,
+                     _C=native, AUTO_WORKSPACE=policy.AUTO_WORKSPACE, has_urma_octets=lambda *_: True)
+        exec(compile(tree, str(path), 'exec'), scope)
+        Buffer = scope['SymmBuffer']
+        args = (group, 192, 1024, 6, 5120, 2304, 1)
+        auto = Buffer(*args)
+        ref = Buffer(*args, prepare_urma=False)
+        view = Buffer(*args, base=auto)
+
+        auto.handle.prepare_combine_urma.assert_called_once_with(hosts)
+        ref.handle.prepare_combine_urma.assert_not_called()
+        self.assertIsNone(ref._combine_urma_rows)
+        self.assertIs(view.handle, auto.handle)
+        self.assertIs(view._combine_urma_rows, auto._combine_urma_rows)
+        dist.all_gather_object.assert_called_once()
+        self.assertEqual(torch.npu.synchronize.call_count, 2)
+        self.assertEqual(dist.barrier.call_count, 2)
+
+        # Opting out of eager setup does not disable later collective preparation.
+        rows = ref.prepare_combine_urma(hosts)
+        ref.handle.prepare_combine_urma.assert_called_once_with(hosts)
+        self.assertIs(ref._combine_urma_rows, rows)
 
     def test_ll_matrix_reuses_one_v0_workspace(self):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
@@ -48,6 +94,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
         class Case:
             def __init__(self, group, hidden, intermediate, experts, topk, capacity, shared, *, base, **kwargs):
                 self.buffer = Buffer(group, experts, capacity, topk, hidden, intermediate, shared, base)
+                self.combine_urma = False
 
             def create_inputs(self, tokens):
                 self.tokens = tokens
@@ -71,7 +118,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, kwargs["low_latency"])))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, profile_timer=False, timer_dir=None,
+            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,
@@ -81,6 +128,19 @@ class FlashCombinePolicyTests(unittest.TestCase):
             scope['test'](0, args)
         self.assertEqual(roots, [(None, 1024)])
         self.assertEqual(observed, [(bs, None, True) for bs in (32, 64, 128, 256, 512, 1024)])
+
+    def test_default_is_limited_to_the_supported_shape(self):
+        flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                     experts=384, topk=6, shared=1, low_latency=None)
+        select = policy.select_pod_union_flash_policy
+        self.assertEqual(select(1024, **flash).backend, 'auto')
+        self.assertEqual(select(1024, **flash, force_mte=True).backend, 'mte')
+        for changes in ({'ep': 32}, {'local_ranks': 4}, {'hidden': 7168}, {'shared': 0}, {'low_latency': False}):
+            with self.subTest(changes=changes):
+                self.assertEqual(select(1024, **(flash | changes)).backend, 'mte')
+        for bs in (0, 192, 768, 4096):
+            with self.subTest(bs=bs):
+                self.assertEqual(select(bs, **flash).backend, 'auto')
 
 
 if __name__ == '__main__':

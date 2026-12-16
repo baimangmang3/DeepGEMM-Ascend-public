@@ -92,7 +92,9 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 
 适用场景为 DeepSeek V4.1 Flash、8 机 × 8 rank 的 EP64 低延迟 decode。BS 按每个 rank 实际传入算子的 token 行数计算。所有受支持的行数均走 V0，例如 1、8、16、32、64、128、192、256、512、768 和 1024。填充后也按相同配置运行。低延迟接口要求每个 rank 最多 4096 行、同一 token 的 top-k 专家互异。
 
-**初始化和捕图。** 各 rank 在捕图前按相同顺序创建根 buffer。EP8/16/32/64 的根 buffer 通过进程组收集各 rank 的主机标识，在支持的拓扑上自动准备通道。单机 EP8 和每台 rank 数相等且为 2 的幂的跨机拓扑支持 LL。各层和捕获桶用 `base=base` 创建 view，共享根 buffer 的通道及 Combine bank。迁移旧调用时删除构造参数 `union_sync`、`union_port_ids` 和手动建链步骤。
+**初始化和捕图。** 各 rank 在捕图前按相同顺序创建根 buffer。EP8/16/32/64 的根 buffer 默认通过进程组收集各 rank 的主机标识，在支持的拓扑上自动准备通道。单机 EP8 和每台 rank 数相等且为 2 的幂的跨机拓扑支持 LL。各层和捕获桶用 `base=base` 创建 view，共享根 buffer 的通道及 Combine bank。迁移旧调用时删除构造参数 `union_sync`、`union_port_ids` 和手动建链步骤。
+
+对于只运行 MTE 的独立参考 buffer，所有 rank 在构造时统一传 `prepare_urma=False`，前向时传 `combine_urma=False`，避免为同一通信组额外创建一套 URMA 通道。`prepare_urma=False` 只跳过根 buffer 的提前建链，并不强制前向使用 MTE。需要低延迟 MTE 时，前向还应显式传 `low_latency=True`。若后续需要捕获 URMA 调用，须在捕图前集体准备好通道。
 
 ```python
 import torch
