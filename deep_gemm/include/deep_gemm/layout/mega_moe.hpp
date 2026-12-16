@@ -35,6 +35,15 @@ constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
 constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
+// EP64 small-batch Count + Q, indexed in 32-bit words. Keep the bank offsets
+// independent of expert count and capacity so draft views can share a root.
+constexpr uint32_t kPacketRanks = 64, kPacketMaxTokens = 1024;
+constexpr uint32_t kFirstPacketWords = kPacketMaxTokens + kL2SectorBytes / sizeof(uint32_t);
+static_assert(kFirstPacketWords >= 1 + kPacketMaxTokens);
+constexpr __aicore__ __attribute__((always_inline)) uint32_t first_packet_idx(uint32_t bank, uint32_t src) {
+    return (bank * kPacketRanks + src) * kFirstPacketWords;
+}
+
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
 constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
@@ -280,6 +289,8 @@ public:
     Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
+    Buffer<uint32_t> first_packets{next_offset,
+        config.num_ranks == kPacketRanks ? 2 * kPacketRanks * kFirstPacketWords : 0, kL2SectorBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // Payload doubles as a readiness flag. Keep both banks outside the

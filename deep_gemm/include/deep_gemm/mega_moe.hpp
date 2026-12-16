@@ -102,7 +102,7 @@ constexpr IntraBlockEvent<1> kLinear1Full{0}, kLinear1Empty{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// AIV1: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
+// AIV1: pull events 0–2 (0–4 for the EP64 slot table); push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
 constexpr uint32_t kNumPullStages = 3;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
@@ -1577,13 +1577,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t kNumOutputSFPairs = 2;
     constexpr uint32_t kNumUBAlignmentBytes = 32;
 
+    constexpr bool kSlots = comm::kUseSlotTable<kWorkspace, kLowLatency>;
+    constexpr uint32_t kPullDepth = kSlots ? 5 : kNumPullStages;
+    static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
     // AIV1 UB with early reduction (bytes); H=hidden
     // Region        Buffers  Bytes/buffer
     // FIX accum           2  STORE_BLOCK_M * BLOCK_N * 2
     // Route weights       1  STORE_BLOCK_M * 4
     // Output SF           2  STORE_BLOCK_M * 4
-    // Pull tokens         3  H
-    // Pull SF             3  align(H/32, 32)
+    // Pull tokens         3/5  H
+    // Pull SF             3/5  align(H/32, 32)
     // Peer offsets        1  num_ranks * 8
     // Progress delta      1  32: [1, 0, ..., 0] for atomic publication
     // Push tokens         3  H * 2
@@ -1597,9 +1600,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
-                                         ub_pull_token.offset(kNumPullStages));
+                                         ub_pull_token.offset(kPullDepth));
 
-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullDepth), kNumUBAlignmentBytes));
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
@@ -1629,7 +1632,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    notify<PIPE_MTE3, PIPE_MTE2, kPullDepth>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
     const uint64_t active_bank_elems = active_bank * kWorkspace.combine_bank_elems;
@@ -1731,6 +1734,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     struct DispatchPullState {
         __gm__ uint32_t* src_m_end = nullptr;
+        __gm__ uint32_t* slots = nullptr;
         uint32_t pool_block_idx = 0;
         uint32_t stage_idx = 0;
         uint32_t m_idx_in_block;
@@ -1784,9 +1788,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (pull.valid_m == 0)
                 return;
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
-                pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
-                for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
-                    __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
+                const uint32_t e = pull.expert.local_expert_idx;
+                if constexpr (kSlots) {
+                    pull.slots = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
+                        e * kConfig.num_ranks * kConfig.num_src_slots_per_expert);
+                } else {
+                    pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, e * kConfig.src_m_end_gm_stride);
+                    for (uint32_t r = 0; r < kConfig.num_ranks; r += kDCacheLineBytes / sizeof(uint32_t))
+                        __asc_aicore::asc_dcci_single(pull.src_m_end + r);
+                }
             }
             if (kConfig.pod_union_fixed_m and not lag_enabled) {
                 const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
@@ -1815,7 +1825,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
                 pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
-                if (pull.src_rank_idx != pull.src_first_rank and
+                if (not kSlots and pull.src_rank_idx != pull.src_first_rank and
                     pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = pull.src_first_rank;
             }
@@ -1830,12 +1840,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = pull.stage_idx;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
-            while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
-                ++ pull.src_rank_idx;
+            uint32_t peer_begin = 0, src_slot_idx;
+            if constexpr (kSlots) {
+                const uint32_t entry = asc_load_dev(pull.slots + pull.src_m_idx);
+                pull.src_rank_idx = entry >> 16;
+                src_slot_idx = entry & 0xffffu;
+            } else {
+                while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
+                    ++ pull.src_rank_idx;
+                peer_begin = pull.src_rank_idx == 0 ? 0 : pull.src_m_end[pull.src_rank_idx - 1] - pull.src_prefix;
+                src_slot_idx = pull.src_m_idx - peer_begin;
+            }
             const uint32_t src_rank_idx = pull.src_rank_idx;
-            const uint32_t peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
-            const uint32_t src_slot_idx = pull.src_m_idx - peer_begin;
-
             consume_src_row();
             const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
 
@@ -1844,44 +1860,65 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             uint64_t token_metadata = 0;
             uint64_t second_metadata = 0;
             uint32_t src_token_stride = 0;
-            if constexpr (kLowLatency) {
-                const uint64_t meta_bank_offset = active_bank * layout::kFastSrcMetadataBankElems;
-                const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
-                    meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
-                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
+            const bool split_weight = kSlots and pull.expert.local_expert_idx == 0;
+            const auto record_ptr = [&](uint32_t slot) __aicore__ {
+                return kWorkspace.fast_src_metadata.get_ptr(buffer, active_bank * layout::kFastSrcMetadataBankElems +
+                    kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, slot, layout::kNumFastSrcSlotsPerExpert));
+            };
+            const auto wait_record = [&](uint32_t slot) __aicore__ {
+                const auto ptr = record_ptr(slot);
+                uint64_t value = 0;
                 comm::wait_until([&]() __aicore__ {
-                    if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
+                    value = asc_load_dev(ptr);
+                    if ((value & layout::kRecordArrivalBit) != 0)
                         return true;
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                asc_store_dev(ptr, uint64_t{0});
+                return value & ~uint64_t{layout::kRecordArrivalBit};
+            };
+            uint32_t second_slot = 0;
+            if constexpr (kLowLatency) {
+                const auto q_ptr = kWorkspace.first_packets.get_ptr(buffer, layout::first_packet_idx(active_bank, src_rank_idx));
+                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
+                // Count was consumed before publishing the slot table. Q may be zero.
+                token_metadata = split_weight ? asc_load_dev(q_ptr + 1 + src_slot_idx) : wait_record(src_slot_idx);
                 timer.finish(AIV_DISPATCH_WAIT, trace);
                 timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
-                asc_store_dev(metadata_ptr, uint64_t{0});
-                token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
 
-                // 首波只探一次下一行，不轮询；两行分别占用已有的相邻 UB 槽。
-                // scale 行有 padding 的形状不能用下面的紧排 DMA。
+                // Preserve the native first-wave two-row DMA. Probe once and only
+                // consume a second record when both rows actually fit this transfer.
                 if constexpr (kConfig.num_input_sf_pairs * sizeof(int16_t) % kNumUBAlignmentBytes == 0) {
                     if (pull.pool_block_idx < num_first_wave_blocks and
-                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kNumPullStages) and
-                        pull.src_m_step != 0 and
-                        dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx] - pull.src_prefix)) {
-                        const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
-                            meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
-                                pull.src_m_idx - peer_begin, layout::kNumFastSrcSlotsPerExpert));
-                        const uint64_t candidate = asc_load_dev(second_ptr);
-                        if ((candidate & layout::kRecordArrivalBit) != 0) {
-                            second_metadata = candidate & ~uint64_t{layout::kRecordArrivalBit};
-                            src_token_stride = dispatch_pair_stride(static_cast<uint32_t>(token_metadata) / kConfig.num_topk,
-                                static_cast<uint32_t>(second_metadata) / kConfig.num_topk, kNumAICores);
-                            if (src_token_stride != 0) {
-                                wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
-                                asc_store_dev(second_ptr, uint64_t{0});
-                                pull.src_rank_idx = src_rank_idx;
-                                consume_src_row();
-                                pull.m_idx_in_block += kNumAICores;
-                                ++step_idx;
+                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kPullDepth) and
+                        pull.src_m_step != 0) {
+                        bool same_peer;
+                        if constexpr (kSlots) {
+                            const uint32_t next = asc_load_dev(pull.slots + pull.src_m_idx);
+                            same_peer = (next >> 16) == src_rank_idx;
+                            second_slot = next & 0xffffu;
+                        } else {
+                            same_peer = dispatch_pair_same_peer(pull.src_m_idx, peer_begin,
+                                                               pull.src_m_end[src_rank_idx] - pull.src_prefix);
+                            second_slot = pull.src_m_idx - peer_begin;
+                        }
+                        if (same_peer) {
+                            const uint64_t candidate = split_weight ? asc_load_dev(q_ptr + 1 + second_slot)
+                                                                    : asc_load_dev(record_ptr(second_slot));
+                            if (split_weight or (candidate & layout::kRecordArrivalBit) != 0) {
+                                second_metadata = candidate & ~uint64_t{layout::kRecordArrivalBit};
+                                src_token_stride = dispatch_pair_stride(static_cast<uint32_t>(token_metadata) / kConfig.num_topk,
+                                    static_cast<uint32_t>(second_metadata) / kConfig.num_topk, kNumAICores);
+                                if (src_token_stride != 0) {
+                                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
+                                    if (not split_weight)
+                                        asc_store_dev(record_ptr(second_slot), uint64_t{0});
+                                    pull.src_rank_idx = src_rank_idx;
+                                    consume_src_row();
+                                    pull.m_idx_in_block += kNumAICores;
+                                    ++step_idx;
+                                }
                             }
                         }
                     }
@@ -1896,7 +1933,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t rows = src_token_stride != 0 ? 2 : 1;
             const uint32_t src_stride = rows == 2 ? src_token_stride : 1;
             const uint32_t dst_stride = rows == 2 ? kNumAICores : 1;
-            pull.stage_idx = (stage_idx + rows) % kNumPullStages;
+            pull.stage_idx = (stage_idx + rows) % kPullDepth;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
                 dispatch_rows += rows;
@@ -1943,6 +1980,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
 
+            // Overlap the FP32 weight arrival with the token and SF transfers.
+            // Both routes must be complete before publishing kDispatched.
+            if (split_weight) {
+                token_metadata |= wait_record(src_slot_idx);
+                if (rows == 2)
+                    second_metadata |= wait_record(second_slot);
+            }
             const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
