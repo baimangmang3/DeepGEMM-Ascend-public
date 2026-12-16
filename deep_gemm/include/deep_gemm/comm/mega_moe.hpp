@@ -1,4 +1,7 @@
 #pragma once
+#ifndef DG_RANK_MODE
+#define DG_RANK_MODE 0
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -144,7 +147,15 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+// During a short LL epoch, the combine receive bank is compact in physical
+// expert order. Keep a full window of reverse indices in the existing UB cache.
+template <const auto& W, bool LL, bool RMS>
+constexpr bool rank_rows = DG_RANK_MODE != 0 && LL && !RMS && !DEEP_GEMM_NATIVE_A4 &&
+    !W.config.pod_union_phases && !W.config.pod_union_fixed_m &&
+    W.config.num_max_tokens_per_rank <= 256 && W.config.num_topk <= 8 &&
+    W.config.hidden <= 5120;
+
+template <const auto& kWorkspace, bool kLowLatency, bool kRankRows = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -170,6 +181,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
         // Metadata owns this UB scratch until the VF completes
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
+        __ubuf__ uint32_t ub_before[1];
+        if constexpr (kRankRows)
+            if (thread_idx == 0)
+                ub_before[0] = 0;
         static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
 
         // Zero this core's expert counters
@@ -197,18 +212,26 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                                           rank_idx, core_idx, peer_idx, next_epoch - 1, *peer_epoch_ptr));
             }
         } else {
-            // Count and stage routes within this core's expert range
+            // Count earlier physical experts during the existing TopK pass.
+            uint32_t earlier = 0;
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp; token_topk_idx < num_tokens * kConfig.num_topk; token_topk_idx += layout::kNumDispatchThreads - kNumThreadsPerWarp) {
                 const auto expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 assert(expert_idx == ~uint32_t{0} or expert_idx < kConfig.num_experts);
                 // Core 0 initializes every route's destination before publishing this epoch
-                if (core_idx == 0)
+                if constexpr (kRankRows)
+                    earlier += expert_idx < expert_begin;
+                if (core_idx == 0 and (not kRankRows or expert_idx == ~uint32_t{0}))
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
                         expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
                 expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+            }
+            if constexpr (kRankRows) {
+                uint32_t warp_count = asc_reduce_add(earlier);
+                if ((thread_idx % kNumThreadsPerWarp) == 0 and warp_count != 0)
+                    asc_atomic_add(ub_before, warp_count);
             }
         }
         // Retire each core's staging; core 0 also retires all route initialization
@@ -243,7 +266,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
-            // Ship route weights with indices to avoid per-route remote Scalar reads
+            // Prefix over all experts of preceding ranks and earlier experts on this rank.
+            uint32_t begin = 0;
+            if constexpr (kRankRows) {
+                begin = ub_before[0];
+                for (uint32_t e = expert_begin; e < expert_idx; ++e)
+                    begin += ub_expert_send_count[e];
+            }
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
@@ -253,9 +282,23 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
                     : kWorkspace.src_token_metadata.get_ptr(remote_base,
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
+                uint32_t route = token_topk_idx;
+                if constexpr (kRankRows) {
+                    // Keep used rows within the original epoch reset footprint even for
+                    // different input lengths on different source ranks.
+                    const uint32_t j = begin + slot_idx;
+                    const uint32_t row = num_tokens == kConfig.num_max_tokens_per_rank ? j :
+                        j + (j / num_tokens) * (kConfig.num_max_tokens_per_rank - num_tokens);
+                    *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) = (dst_rank_idx << 24) | row;
+                    route |= row << 16;  // bit 31 remains the arrival flag
+                }
                 asc_stcg(dst_meta_ptr,
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | route);
             }
+        }
+        if constexpr (kRankRows) {
+            asc_threadfence();
+            asc_syncthreads();
         }
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0)
@@ -328,28 +371,31 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
                 }
             } else {
-                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = kRankRows && DG_RANK_MODE >= 3 ? 1u : get_src_m_stride(carry, num_src_ranks);
                 num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
             }
             if (cumulative_local_expert_recv_stats != nullptr)
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
         }
     }
-    if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
+    // Publish reverse indices before allowing any local reduction to start.
+    const uint32_t participants = min(kNumAICores, max(kNumExpertsPerRank, kRankRows ? num_metadata_cores : 0u));
+    if (thread_idx < kNumThreadsPerWarp and core_idx < participants) {
         asc_threadfence();
         if (thread_idx == 0) {
             if constexpr (kConfig.pod_union_phases) {
                 asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
                 asc_threadfence();
             }
-            asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
+            if (core_idx < kNumExpertsPerRank)
+                asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
             asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
         }
     }
     if (thread_idx == 0) {
         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
         uint32_t packed_count;
-        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
+        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == participants * layout::kCountArrivalBit,
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
     }
 

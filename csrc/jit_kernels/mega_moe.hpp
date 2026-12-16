@@ -2,6 +2,8 @@
 
 #include <torch/types.h>
 #include <functional>
+#include <cstdlib>
+#include <string_view>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
@@ -42,9 +44,19 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // A group must use the same routing layout. Never infer this from a rank-local BS.
+    const char* value = std::getenv("DG_MOE_RANK_MODE");
+    int rank_mode = 0;
+    if (value && is_low_latency && !config.native_a4) {
+        const std::string_view mode(value);
+        for (int v = 2; v <= 12; ++v)
+            if (mode == std::to_string(v))
+                rank_mode = v;
+    }
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DG_RANK_MODE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -52,7 +64,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0, rank_mode,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
