@@ -1,0 +1,15 @@
+{
+  "package": "tilexr",
+  "version": "0.3.0",
+  "wheel": "tilexr-0.3.0-cp312-cp312-linux_aarch64.whl",
+  "sha256": "42a2ee8b007684b19d84b3883fcf5ab6cb39638b8265fa123916cfbc60f5beaa",
+  "bytes": 2051538,
+  "source_archive": "tilexr_0.3.zip",
+  "source_archive_sha256": "46846d54ae257eb4b613d1910a4717d67c9d92dac0c4a4f7f18598025be8ae18",
+  "upstream": "https://github.com/LingquLab/TileXR/pull/276",
+  "build_commit": null,
+  "origin": "user-provided prebuilt archive",
+  "python_abi": "cp312",
+  "platform": "linux_aarch64",
+  "runtime_tested_for_this_benchmark": false
+}

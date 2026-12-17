@@ -1,0 +1,252 @@
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 55f85a5..65e9e6c 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -21,6 +21,7 @@
+ #include "../jit/jit.hpp"
+ #include "../jit_kernels/mega_moe.hpp"
+ #include "../jit_kernels/clock_align.hpp"
++#include "../jit_kernels/ep16_send.hpp"
+
+ namespace deep_gemm::mega_moe {
+
+@@ -304,6 +305,33 @@ static void register_apis(py::module_& m) {
+         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
+              py::arg("rank_hosts") = std::vector<uint32_t>{})
+         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
++    m.def("_ep16_send_warmup", [] {
++        ep16_send::compile<false>();
++        ep16_send::compile<true>();
++    });
++    m.def("_ep16_send", [](const SymmBuffer& handle, uint32_t rank, uint32_t urma_workers,
++                           const torch::Tensor& ticks, bool profile) {
++        TORCH_CHECK(handle.buffer_ptrs.size() == 16 and rank < 16 and
++                    static_cast<uint64_t>(handle.buffer_ptrs[rank]) ==
++                    reinterpret_cast<uintptr_t>(handle.buffer.data_ptr()) and
++                    handle.buffer.nbytes() == (64 + 192) * 5120,
++                    "EP16 send requires its local rank and a dedicated 1280 KiB buffer");
++        TORCH_CHECK(urma_workers == 0 or urma_workers == 8 or urma_workers == 16,
++                    "URMA worker count must be 0, 8 or 16");
++        TORCH_CHECK(ticks.device() == handle.buffer.device() and ticks.is_contiguous() and
++                    ticks.scalar_type() == torch::kInt64 and ticks.dim() == 2 and
++                    ticks.size(0) == 16 and ticks.size(1) == 64, "invalid EP16 trace");
++        TORCH_CHECK(urma_workers == 0 or
++                    (handle.allocation->urma != nullptr and handle.allocation->urma->device_jetty_cache != nullptr),
++                    "prepare URMA channels before sending");
++        const c10::DeviceGuard guard(handle.buffer.device());
++        const auto kernel = profile ? ep16_send::compile<true>() : ep16_send::compile<false>();
++        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 16},
++                    handle.buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(),
++                    handle.allocation->urma ? handle.allocation->urma->device_channels : nullptr,
++                    handle.allocation->urma ? handle.allocation->urma->device_jetty_cache : nullptr,
++                    rank, urma_workers, ticks.data_ptr<int64_t>());
++    });
+     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
+     m.attr("_clock_align_samples") = clock_align::kSamples;
+     m.def("_clock_align_warmup", [] {
+diff --git a/csrc/backends/urma.hpp b/csrc/backends/urma.hpp
+index b4c2065..c7ad9c3 100644
+--- a/csrc/backends/urma.hpp
++++ b/csrc/backends/urma.hpp
+@@ -34,6 +34,8 @@ struct UrmaChannels {
+     std::vector<std::string> names;
+     const std::vector<uint32_t> rank_hosts;
+     void* device_channels = nullptr;
++    void* device_jetty_cache = nullptr;
++    static constexpr size_t kJettyCacheBytesPerCore = 3200;
+
+     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
+                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
+@@ -237,9 +239,13 @@ struct UrmaChannels {
+         const size_t num_table_bytes = table.size() * sizeof(ChannelHandle);
+         DJ_ACL_CHECK(aclrtMalloc(&device_channels, num_table_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+         DJ_ACL_CHECK(aclrtMemcpy(device_channels, num_table_bytes, table.data(), num_table_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
++        const size_t num_cache_bytes = static_cast<size_t>(num_jetties) * kJettyCacheBytesPerCore;
++        DJ_ACL_CHECK(aclrtMalloc(&device_jetty_cache, num_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
++        DJ_ACL_CHECK(aclrtMemset(device_jetty_cache, num_cache_bytes, 0, num_cache_bytes));
+     }
+
+     ~UrmaChannels() {
++        if (device_jetty_cache != nullptr) aclrtFree(device_jetty_cache);
+         if (device_channels != nullptr) aclrtFree(device_channels);
+         if (not channels.empty()) HcommChannelDestroy(channels.data(), channels.size());
+         for (uint32_t lane = 0; lane < urma::kCombineNumLanes; ++lane) {
+diff --git a/csrc/jit_kernels/ep16_send.hpp b/csrc/jit_kernels/ep16_send.hpp
+new file mode 100644
+index 0000000..abfd4f6
+--- /dev/null
++++ b/csrc/jit_kernels/ep16_send.hpp
+@@ -0,0 +1,15 @@
++#pragma once
++#include "../jit/jit.hpp"
++
++namespace deep_gemm::ep16_send {
++template <bool Profile>
++static auto compile() {
++    return jit->compile("ep16_send", std::string(R"(
++#include <deep_gemm/ep16_send.hpp>
++static void __instantiate() {
++    auto p = reinterpret_cast<void*>(&deep_gemm::ep16_send::run<)") +
++        (Profile ? "true" : "false") + R"(>);
++}
++)");
++}
++} // namespace deep_gemm::ep16_send
+diff --git a/deep_gemm/include/deep_gemm/ep16_send.hpp b/deep_gemm/include/deep_gemm/ep16_send.hpp
+new file mode 100644
+index 0000000..8f0e9d2
+--- /dev/null
++++ b/deep_gemm/include/deep_gemm/ep16_send.hpp
+@@ -0,0 +1,130 @@
++#pragma once
++#include <deep_gemm/common.hpp>
++#if DG_DEVICE_CODE
++#include <deep_gemm/comm/urma.hpp>
++#include <deep_gemm/layout/sym_buffer.hpp>
++#include <deep_gemm/mega_moe_timer_device.hpp>
++#endif
++
++namespace deep_gemm::ep16_send {
++constexpr uint32_t kWorkers = 16, kRows = 12, kBytes = 5120, kWords = 64;
++constexpr uint32_t kMemBatchRows = 4, kMemBatches = kRows / kMemBatchRows;
++constexpr uint32_t kJettyCacheBytesPerCore = 3200;
++constexpr uint32_t kBufferBytes = (64 + kWorkers * kRows) * kBytes;
++static_assert(kRows % kMemBatchRows == 0);
++
++// Two workers per peer, rotated across senders. The receive slab is indexed by
++// source slot, then by the route's ordinal within this destination.
++struct Route {
++    uint32_t peer, first, dst;
++    __aicore__ constexpr Route(uint32_t rank, uint32_t worker):
++        peer((8 ^ (rank & 8)) + ((rank + worker) & 7)), first((worker / 8) * kRows),
++        dst((64 + (rank % 8) * 24 + first) * kBytes) {}
++
++    // Invert destination = (token * 6 + choice) % 16, reusing the original token.
++    __aicore__ constexpr uint32_t src(uint32_t i) const {
++        return ((peer + (first + i) * 16) / 6) * kBytes;
++    }
++};
++
++#if DG_DEVICE_CODE
++constexpr PipeEvent<PIPE_MTE3, PIPE_S> kStage{0}, kRetire{2};
++constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kReady{0};
++static_assert(kMemBatches <= kNumPipeEvents);
++
++template <bool Profile>
++struct Trace {
++    __gm__ int64_t* ticks;
++    uint32_t pos = 2;
++    __aicore__ void next() {
++        if constexpr (Profile)
++            mega_moe::PipelineTimer<true>::mark(ticks + pos++);
++    }
++};
++
++template <bool Profile>
++__aicore__ inline bool send_urma(__gm__ uint8_t* buf, __gm__ void* channels, __gm__ uint8_t* jetty_cache,
++                                uint32_t rank, uint32_t worker, Route route, Trace<Profile>& trace) {
++    constexpr uint32_t kStateBytes = aligned(static_cast<uint32_t>(sizeof(urma::State<16>)), kDataBlockBytes);
++    static_assert(kStateBytes <= kJettyCacheBytesPerCore);
++    // Use raw UB storage as in the native communication kernel. State's
++    // implicit C++ constructor has no UB address-space specialization.
++    __ubuf__ uint64_t state_words[kStateBytes / sizeof(uint64_t)];
++    auto* state = reinterpret_cast<__ubuf__ urma::State<16>*>(state_words);
++    __ubuf__ uint64_t wqes[2 * 9 * 8];
++    auto* cache_gm = jetty_cache ? jetty_cache + static_cast<uint64_t>(worker) * kJettyCacheBytesPerCore : nullptr;
++    urma::Jetty<16, 2, 9, kStage> jetty(state, wqes, channels, rank, worker, cache_gm);
++    if (!jetty.has_peer(route.peer) || state->sq_depth < kRows + 4 ||
++        state->cq_depth < 2 || state->completed != state->completions)
++        return false;
++    trace.next();
++    for (uint32_t begin = 0; begin < kRows; begin += 8) {
++        jetty.begin_stage(state->head);
++        trace.next();
++        for (uint32_t i = begin; i < begin + 8 && i < kRows; ++i)
++            state->head = jetty.write_at(state->head, route.peer, route.dst + i * kBytes,
++                                        buf + route.src(i), kBytes);
++        jetty.checkpoint_last_write();
++        trace.next();
++        jetty.flush_stage();
++        trace.next();
++        notify<PIPE_MTE3, PIPE_S>(kRetire);
++        wait<PIPE_MTE3, PIPE_S>(kRetire);
++        trace.next();
++        jetty.commit();
++        trace.next();
++    }
++    const auto start = asc_get_system_cycle();
++    while (jetty.poll() != state->completions)
++        if (asc_get_system_cycle() - start > 5'000'000'000ULL)
++            return false;
++    return true;
++}
++
++template <bool Profile>
++__aicore__ inline void send_mem(__gm__ uint8_t* buf, __gm__ int64_t* offsets, Route route,
++                                Trace<Profile>& trace) {
++    // Keep all 12 rows (60 KiB) in disjoint UB slots to avoid MTE3->MTE2 stalls,
++    // and merge each 4 contiguous destination rows into one 20 KiB MTE3 burst.
++    __ubuf__ uint8_t data[kRows * kBytes];
++    auto* dst = layout::SymBuffer::map(buf + route.dst, route.peer, offsets);
++    trace.next();
++    #pragma unroll
++    for (uint32_t b = 0; b < kMemBatches; ++b) {
++        const uint32_t row_base = b * kMemBatchRows;
++        #pragma unroll
++        for (uint32_t r = 0; r < kMemBatchRows; ++r)
++            copy_gm_to_ub(data + (row_base + r) * kBytes, buf + route.src(row_base + r),
++                          1, kBytes, kBytes);
++        notify<PIPE_MTE2, PIPE_MTE3>(kReady, b);
++        trace.next();
++        wait<PIPE_MTE2, PIPE_MTE3>(kReady, b);
++        trace.next();
++        copy_ub_to_gm(dst + row_base * kBytes, data + row_base * kBytes,
++                      1, kMemBatchRows * kBytes, kMemBatchRows * kBytes);
++        trace.next();
++    }
++    notify<PIPE_MTE3, PIPE_S>(kRetire);
++    wait<PIPE_MTE3, PIPE_S>(kRetire);
++}
++
++template <bool Profile>
++__global__ __mix__(0, 1) void run(__gm__ uint8_t* buf, __gm__ int64_t* offsets, __gm__ void* channels,
++                                 __gm__ uint8_t* jetty_cache, uint32_t rank, uint32_t urma_workers,
++                                 __gm__ int64_t* ticks) {
++    asc_init();
++    const uint32_t worker = asc_get_block_idx();
++    auto* lane = ticks + worker * kWords;
++    mega_moe::PipelineTimer<true>::mark(lane);
++    Trace<Profile> trace{lane};
++    const Route route(rank, worker);
++    if (worker < urma_workers) {
++        if (!send_urma(buf, channels, jetty_cache, rank, worker, route, trace))
++            return; // Missing end marker rejects the round on every rank.
++    } else {
++        send_mem(buf, offsets, route, trace);
++    }
++    mega_moe::PipelineTimer<true>::mark(lane + 1);
++}
++#endif
++} // namespace deep_gemm::ep16_send
+diff --git a/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp b/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp
+index 6cb48bb..2e0be2c 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp
+@@ -13,11 +13,15 @@ class PipelineTimer {
+     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+
+     __aicore__ void write(uint32_t slot, bool end) {
+-        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
+-                      static_cast<int64_t>(asc_get_system_cycle()));
++        mark(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end);
+     }
+
+ public:
++    // Single boundary for compact, caller-owned benchmark traces.
++    static __aicore__ void mark(__gm__ int64_t* slot) {
++        asc_store_dev(slot, static_cast<int64_t>(asc_get_system_cycle()));
++    }
++
+     __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
+     __aicore__ void start(FixedTiming type) {
+         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)

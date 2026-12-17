@@ -46,6 +46,10 @@ cat develop.sh
 
 For the `deep_gemm_pod` wheel, build from this checkout and install it into the model worker's Python environment. See the [POD build and installation commands](docs/megamoe-pod-inference.md#pod-install).
 
+### EP16 跨机发送基准
+
+EP16 的跨机 MEM、URMA 和 Hybrid 发送场景、校时参数、构建命令、统计口径与 Profile 输出说明见 [EP16 发送基准使用指南](tests/ep16_send/README.md)。验证前先阅读其中的环境约束和正确性检查要求。
+
 ## Interfaces
 
 ### Kernel Interface
