@@ -1768,6 +1768,62 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         pull.src_m_idx = next;
     };
 
+    // Only the owner of a source slot may consume and reset its record.
+    const auto consume_record = [&](__gm__ uint64_t* ptr) __aicore__ {
+        uint64_t value = 0;
+        comm::wait_until([&]() __aicore__ {
+            value = asc_load_dev(ptr);
+            if ((value & layout::kRecordArrivalBit) != 0)
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        asc_store_dev(ptr, uint64_t{0});
+        return value & ~uint64_t{layout::kRecordArrivalBit};
+    };
+
+    // Slot routing excludes native A4. Reuse its otherwise idle, per-block progress
+    // counters for local weight producers, independently of the GMM1 dispatch gate.
+    constexpr auto kWeightReady = layout::kLinear1SecondReady;
+
+    // With slot routing, expert 0 owns a contiguous prefix of pool blocks.
+    // Keep its weight cursor independent of pull, which can already be on a
+    // different expert. No per-row queue or additional GM storage is needed.
+    struct WeightCursor {
+        uint32_t block = 0, blocks = 0, row = 0, valid_m = 0;
+        uint32_t tokens = 0, stride = 0, step = 0, idx = 0;
+    } pending;
+    const auto advance_weights = [&]() __aicore__ -> bool {
+        const auto slots = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
+        const auto weights = kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(
+            buffer, static_cast<uint64_t>(pending.block) * BLOCK_M);
+        const uint32_t start = pending.row;
+        while (pending.row < pending.valid_m) {
+            const uint32_t entry = asc_load_dev(slots + pending.idx);
+            const auto ptr = kWorkspace.fast_src_metadata.get_ptr(buffer, active_bank * layout::kFastSrcMetadataBankElems +
+                kConfig.get_src_metadata_idx(0, entry >> 16, entry & 0xffffu, layout::kNumFastSrcSlotsPerExpert));
+            const uint64_t record = asc_load_dev(ptr);
+            // Retry this exact slot next turn. Only the owner clears an arrived record.
+            if ((record & layout::kRecordArrivalBit) == 0)
+                return pending.row != start;
+            asc_store_dev(ptr, uint64_t{0});
+            asc_store_dev(weights + pending.row, static_cast<uint32_t>(record >> 32));
+            pending.row += kNumAICores;
+            pending.idx += pending.step;
+            if (pending.idx >= pending.tokens)
+                pending.idx -= pending.tokens;
+        }
+        if (core_idx < pending.valid_m)
+            publish_block_progress(kWeightReady, num_shared_m_blocks + pending.block);
+        if (++pending.block < pending.blocks) {
+            const auto rows = layout::get_expert_block_rows(pending.tokens, pending.blocks, pending.block);
+            pending.valid_m = rows.end - rows.begin;
+            pending.row = core_idx;
+            pending.idx = static_cast<uint64_t>(rows.begin + core_idx) * pending.stride % pending.tokens;
+        }
+        return true;
+    };
+
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
         if (pull.m_idx_in_block == core_idx) {
@@ -1831,6 +1887,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
 
+        if constexpr (kSlots) {
+            if (pull.pool_block_idx == 0 and pull.expert.local_expert_idx == 0) {
+                pending.blocks = pull.expert.num_expert_m_blocks;
+                pending.row = core_idx;
+                pending.valid_m = pull.valid_m;
+                pending.tokens = pull.src_count;
+                pending.stride = pull.src_m_stride;
+                pending.step = pull.src_m_step;
+                pending.idx = pull.src_m_idx;
+            }
+        }
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             if constexpr (kTimer)
                 if (dispatch_rows == 0)
@@ -1865,25 +1932,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return kWorkspace.fast_src_metadata.get_ptr(buffer, active_bank * layout::kFastSrcMetadataBankElems +
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, slot, layout::kNumFastSrcSlotsPerExpert));
             };
-            const auto wait_record = [&](uint32_t slot) __aicore__ {
-                const auto ptr = record_ptr(slot);
-                uint64_t value = 0;
-                comm::wait_until([&]() __aicore__ {
-                    value = asc_load_dev(ptr);
-                    if ((value & layout::kRecordArrivalBit) != 0)
-                        return true;
-                    comm::backoff();
-                    return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                asc_store_dev(ptr, uint64_t{0});
-                return value & ~uint64_t{layout::kRecordArrivalBit};
-            };
             uint32_t second_slot = 0;
             if constexpr (kLowLatency) {
                 const auto q_ptr = kWorkspace.first_packets.get_ptr(buffer, layout::first_packet_idx(active_bank, src_rank_idx));
                 const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 // Count was consumed before publishing the slot table. Q may be zero.
-                token_metadata = split_weight ? asc_load_dev(q_ptr + 1 + src_slot_idx) : wait_record(src_slot_idx);
+                token_metadata = split_weight ? asc_load_dev(q_ptr + 1 + src_slot_idx) : consume_record(record_ptr(src_slot_idx));
                 timer.finish(AIV_DISPATCH_WAIT, trace);
                 timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
 
@@ -1980,17 +2034,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
 
-            // Overlap the FP32 weight arrival with the token and SF transfers.
-            // Both routes must be complete before publishing kDispatched.
-            if (split_weight) {
-                token_metadata |= wait_record(src_slot_idx);
-                if (rows == 2)
-                    second_metadata |= wait_record(second_slot);
-            }
+            // Expert 0 only needs Q for the activation pull and the Combine return address.
             const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
-                asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
+                if (not split_weight)
+                    asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
                 asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
             };
             store_route(pool_m_idx, token_metadata);
@@ -2091,10 +2140,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                          is_shared, activation_clamp, timer);
 #else
             if (epi.m_idx_in_block == 0) {
-                if constexpr (kTimer)
-                    swiglu_start = asc_get_system_cycle();
                 epi.valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M) :
                     epi.expert.advance_to(buffer, pool_block_idx);
+                if constexpr (kSlots) {
+                    // A dispatched block can start GMM1 before all weights arrive.
+                    // Yield to the scheduler instead of synchronizing the N tiles.
+                    if (not is_shared and epi.expert.local_expert_idx == 0) {
+                        if (not comm::is_block_ready<kWorkspace>(buffer, kWeightReady,
+                                num_shared_m_blocks + pool_block_idx, min(epi.valid_m, kNumAICores)))
+                            return;
+                        asc_sync_data_barrier(DSB_DDR);
+                    }
+                }
+                if constexpr (kTimer)
+                    swiglu_start = asc_get_system_cycle();
             }
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
@@ -2437,7 +2496,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const uint32_t push_limit = lag_enabled ? lag_limits.push :
             (kConfig.pod_union_fixed_m ? (v4_mixed and v4_pass == 0 ? v4_begin : v4_end) : phase_limit);
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
-        if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
+        if (pull_finished and (not kSlots or pending.block == pending.blocks) and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks) {
             close_sched_poll();
             return true;
@@ -2448,6 +2507,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
+        // Issue the next pull first so remaining DMA can overlap scalar weight
+        // consumption. Also retry on turns with no pull, including the final drain.
+        bool weights_progressed = false;
+        if constexpr (kSlots) {
+            if (pending.block < pending.blocks and pending.block < prev_pull_blk)
+                weights_progressed = advance_weights();
+        }
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
         if (metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
@@ -2456,7 +2522,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
         if constexpr (kLowLatency) {
-            const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
+            const bool progressed = weights_progressed or (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
             if (not progressed) {
