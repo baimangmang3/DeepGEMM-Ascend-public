@@ -24,6 +24,11 @@ namespace deep_gemm::mega_moe {
 
 constexpr bool kUseSentinelCombine = true;
 
+template <const auto& W, bool LL>
+constexpr bool kSmallReset = comm::kUseSlotTable<W, LL> and W.config.hidden == 5120 and
+    W.config.num_max_tokens_per_rank <= layout::BLOCK_M and W.combine_geometry.hidden == W.config.hidden and
+    W.combine_geometry.topk == W.config.num_topk and W.combine_geometry.tokens == 1024;
+
 using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
@@ -691,7 +696,7 @@ template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsn
           typename epilogue_fn_t = NoPendingEpilogue>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
-                                               uint64_t active_bank, uint32_t prev_tokens,
+                                               uint64_t active_bank, uint64_t prev_tokens,
                                                CombineReduceState<kWorkspace>& reduce,
                                                __gm__ rmsnorm_type* rms_weight, float rms_eps,
                                                PipelineTimer<kTimer>& timer, const epilogue_fn_t& poll_epilogue = {}) {
@@ -760,7 +765,13 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         // must also rearm slots written by its target predecessor.
         if ((aiv_idx & 1u) == 0 and prev_tokens > 0) {
             const uint32_t core_idx = aiv_idx >> 1;
-            const uint32_t reset_tokens = min(prev_tokens, kWorkspace.combine_geometry.tokens);
+            // Use the producer's extent even when the new request is smaller.
+            const uint32_t prev_rows = static_cast<uint32_t>(prev_tokens >> 32);
+            const bool compact = kSmallReset<kWorkspace, kLowLatency> and prev_rows != 0 and
+                prev_rows <= kWorkspace.combine_geometry.tokens * kWorkspace.combine_geometry.topk;
+            const uint32_t reset_slots = compact ? 1u : kWorkspace.combine_geometry.topk;
+            const uint32_t reset_tokens = compact ? prev_rows :
+                min(static_cast<uint32_t>(prev_tokens), kWorkspace.combine_geometry.tokens);
             const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
             const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
             const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
@@ -785,7 +796,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 #endif
                 constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
                 constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
-                for (uint32_t reset_slot = 0; reset_slot < kWorkspace.combine_geometry.topk; ++ reset_slot) {
+                for (uint32_t reset_slot = 0; reset_slot < reset_slots; ++ reset_slot) {
                     for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxBurstRows) {
                         const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
                         const uint64_t m_idx = static_cast<uint64_t>(reset_slot) * kWorkspace.combine_geometry.tokens + tok;
@@ -1011,7 +1022,7 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
     sched::LinearTaskState schedule{};
     sched::ExpertCursor<kWorkspace, kLowLatency> expert{.rank_idx = rank_idx};
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, (comm::kSingleProgress<kWorkspace> ? 0u : core_idx % layout::kNumProgressShards), kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
             asc_atomic_add(progress, uint32_t{1});
@@ -1545,7 +1556,12 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         // A different slot pitch can dirty rows outside the prefix of every
         // reserved slot. In that case rearm the full bank on the next call.
         const uint32_t dirty_tokens = (same_pitch or num_tokens == 0) ? num_tokens : kWorkspace.combine_geometry.tokens;
-        asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? dirty_tokens : 0u});
+        // Low word preserves conservative reset for every other shape. High word
+        // bounds all writes in the active bank by the producer's six slot pitches.
+        constexpr uint64_t rows = kConfig.num_topk * uint64_t{kConfig.num_max_tokens_per_rank};
+        const uint64_t extent = kSentinel and kSmallReset<kWorkspace, kLowLatency> and num_tokens ?
+            rows << 32 : 0ull;
+        asc_store_dev(&retired->prev_tokens, extent | uint64_t{kSentinel ? dirty_tokens : 0u});
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -1560,7 +1576,7 @@ constexpr uint32_t kCombineWqeRows = 64;
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
-                                          uint64_t current_epoch, uint32_t prev_tokens,
+                                          uint64_t current_epoch, uint64_t prev_tokens,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer,
                                           __gm__ rmsnorm_type* rms_weight, float rms_eps, PipelineTimer<kTimer>& timer
@@ -1717,7 +1733,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, (comm::kSingleProgress<kWorkspace> ? 0u : core_idx % layout::kNumProgressShards), kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
             asc_atomic_add(progress, uint32_t{1});
@@ -2707,7 +2723,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     const uint64_t current_epoch = kSentinel ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
-    const uint32_t prev_tokens = kSentinel ? static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens)) : 0u;
+    const uint64_t prev_tokens = kSentinel ? asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens) : 0ull;
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
     CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
     if constexpr (kRMSNorm) {

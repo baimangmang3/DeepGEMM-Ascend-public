@@ -63,6 +63,11 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
+// Keep the registered four-shard layout and all completion thresholds unchanged.
+template <const auto& W>
+constexpr bool kSingleProgress = kUseSlotTable<W, true> and W.config.hidden == 5120 and
+    W.config.num_max_tokens_per_rank <= layout::BLOCK_M / 2;
+
 template <const auto& kWorkspace>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
@@ -70,7 +75,7 @@ __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressSt
     // Each shard increases monotonically; their sum cannot publish readiness early
     uint32_t completed = 0;
     #pragma unroll
-    for (uint32_t shard_idx = 0; shard_idx < layout::kNumProgressShards; ++ shard_idx)
+    for (uint32_t shard_idx = 0; shard_idx < (kSingleProgress<kWorkspace> ? 1u : layout::kNumProgressShards); ++ shard_idx)
         completed += asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
             kConfig.get_progress_idx(stage, progress_slot_idx, shard_idx, kWorkspace.num_max_progress_blocks)));
     return completed >= num_expected_completions;
@@ -168,15 +173,24 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 
     constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;
     constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
-    const uint32_t warp_idx = thread_idx / kNumThreadsPerWarp;
+    constexpr bool kFreeReceiver = kSlots and kConfig.hidden == 5120 and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
+    // Warp 0 handles receive prefixes. Assign its two outgoing operations to an idle warp.
+    constexpr uint32_t kSpare = 2 * kNumExpertsPerRank;
+    static_assert(not kFreeReceiver or kSpare + 1 < kNumWarps);
+    const uint32_t phys_warp = thread_idx / kNumThreadsPerWarp;
+    const uint32_t warp_idx = kFreeReceiver and (phys_warp == 0 or phys_warp == kSpare) ?
+        kSpare - phys_warp : phys_warp;
     const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
-    if constexpr (kLowLatency) {
+    // In EP64 all AIV0s join route staging. Broadcast the bank at its existing barrier.
+    constexpr bool kReuseEpoch = kSlots and kConfig.hidden == 5120 and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
+    static_assert(not kReuseEpoch or kConfig.num_ranks >= kNumAICores);
+    if constexpr (kLowLatency and not kReuseEpoch) {
         if (thread_idx == 0)
             ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
         asc_syncthreads();
     }
-    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    uint64_t meta_bank = (kLowLatency and not kReuseEpoch) ? ub_meta_bank[0] : 0ull;
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -211,6 +225,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto previous = __builtin_bit_cast(layout::RetiredState,
                                                      asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
             next_epoch = previous.epoch + 1;
+            if constexpr (kReuseEpoch)
+                if (thread_idx == 0)
+                    ub_meta_bank[0] = next_epoch & 1ull;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
             // In URMA sentinel mode, expert_recv_count, first_packets, fast_src_metadata and combine_input are all double-buffered by
@@ -240,6 +257,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Retire each core's staging; core 0 also retires all route initialization
         asc_threadfence();
         asc_syncthreads();
+        if constexpr (kReuseEpoch)
+            meta_bank = ub_meta_bank[0];
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
@@ -248,7 +267,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             if constexpr (kSlots) {
                 static_assert(2 * kNumExpertsPerRank < kNumWarps);
-                // Warps 0/6 publish [count|ready, q0, ...]. Warp 15 independently
+                // Logical warps 0/6 publish [count|ready, q0, ...]. Warp 15 independently
                 // sends the ten standalone counts. Empty sources still send a header.
                 if (warp_idx == 0 or warp_idx == kNumExpertsPerRank) {
                     const uint32_t dst = 2 * core_idx + static_cast<uint32_t>(warp_idx == kNumExpertsPerRank);
@@ -290,7 +309,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         if constexpr (kLowLatency)
             send_counts();
         // Each warp sends one expert at a time
-        for (uint32_t expert_idx = expert_begin + thread_idx / kNumThreadsPerWarp;
+        for (uint32_t expert_idx = expert_begin + warp_idx;
              expert_idx < expert_end; expert_idx += kNumWarps) {
             const uint32_t num_send_tokens = ub_expert_send_count[expert_idx];
             if constexpr (kLowLatency)
