@@ -44,10 +44,61 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t first_packet_idx(ui
     return (bank * kPacketRanks + src) * kFirstPacketWords;
 }
 
+// EP64 source table: ordinal [15:0], rank [21:16], count - 1 [31:22].
+// Only packed dispatch needs peer bounds. Reuse the spare bits of the original word.
+static_assert(kPacketRanks == 64 && kPacketMaxTokens <= 1024);
+struct SourceSlot {
+    uint32_t word;
+    __aicore__ constexpr uint32_t rank() const { return (word >> 16) & (kPacketRanks - 1); }
+    __aicore__ constexpr uint32_t ordinal() const { return word & 0xffffu; }
+    __aicore__ constexpr uint32_t count() const { return (word >> 22) + 1; }
+};
+
+template <bool Packed>
+__aicore__ constexpr __attribute__((always_inline)) uint32_t source_slot_word(
+        uint32_t rank, uint32_t ordinal, uint32_t count) {
+    return (rank << 16) | ordinal | (Packed ? (count - 1) << 22 : 0u);
+}
+
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
 constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
 constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
+
+// URMA LL uses at most 4096 tokens and 32 routes/token. Keep the arrival
+// bit free in fast metadata. Routed metadata also carries a 0..4 row count.
+constexpr uint32_t kReturnTokenBits = 12, kReturnRowBits = 17, kReturnBatch = 4;
+// Source ranks independently select their return layout from the local batch size.
+constexpr uint32_t kCompactRoute = 1u << (kReturnTokenBits + kReturnRowBits);
+// In producer-local metadata the high bit marks a row carrying a packet length.
+// URMA supports up to 64 ranks, leaving this bit free in the rank byte.
+constexpr uint32_t kGroupedRows = 1u << 31;
+constexpr uint32_t kReturnRowMask = (1u << kReturnRowBits) - 1;
+static_assert(kNumFastSrcSlotsPerExpert == (1u << kReturnTokenBits));
+static_assert(kNumFastSrcSlotsPerExpert * 32 <= (1u << kReturnRowBits));
+static_assert(kReturnTokenBits + kReturnRowBits < 31 && kReturnRowBits + 3 <= 24);
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t pack_return_route(uint32_t token, uint32_t row) {
+    return kCompactRoute | token | (row << kReturnTokenBits);
+}
+__aicore__ constexpr uint32_t return_token(uint32_t route) {
+    return route & (kNumFastSrcSlotsPerExpert - 1);
+}
+constexpr uint32_t return_batch_width(uint32_t num_tokens) {
+    return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
+}
+
+template <uint32_t Width>
+__aicore__ constexpr uint32_t return_batch_rows(uint32_t offset, uint32_t remaining) {
+    return offset % Width ? 0 : (remaining < Width ? remaining : Width);
+}
+
+// Retire the layout with the length: the next launch can change backend or BS.
+constexpr uint32_t kPackedReturnBank = 1u << 31;
+__aicore__ constexpr uint64_t reset_row(uint32_t previous, uint32_t capacity, uint32_t slot, uint32_t token) {
+    const uint32_t stride = previous & kPackedReturnBank ? (previous & ~kPackedReturnBank) : capacity;
+    return static_cast<uint64_t>(slot) * stride + token;
+}
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -245,6 +296,25 @@ struct RetiredState {
 struct CombineGeometry {
     uint32_t topk, tokens, hidden;
 
+    // A view with a different pitch can dirty rows beyond the usual slot
+    // prefixes. The next launch must then rearm the entire reserved bank.
+    constexpr __aicore__ uint32_t retired_tokens(uint32_t count, uint32_t capacity,
+                                                uint32_t row_hidden, bool packed) const {
+        if (count == 0)
+            return 0;
+        if (capacity != tokens || row_hidden != hidden)
+            return tokens;
+        return packed ? count | kPackedReturnBank : count;
+    }
+
+    // Low word describes the producer layout for every consumer. A small
+    // EP64 consumer can reset the contiguous high-word extent in one pass.
+    constexpr __aicore__ uint64_t retired_extent(uint32_t count, uint32_t capacity, uint32_t row_hidden,
+                                                bool packed, bool small_reset) const {
+        const uint64_t rows = small_reset && count ? uint64_t{topk} * (packed ? count : capacity) : 0;
+        return (rows << 32) | retired_tokens(count, capacity, row_hidden, packed);
+    }
+
     constexpr __aicore__ uint64_t bank_elems() const {
         return static_cast<uint64_t>(topk) * tokens * hidden;
     }
@@ -295,6 +365,7 @@ public:
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // Payload doubles as a readiness flag. Keep both banks outside the
     // shape-dependent scratch that target and draft views may overwrite.
+    // Packed LL returns occupy a compact prefix of the same reserved bank.
     CombineGeometry combine_geometry;
     const uint64_t combine_bank_elems = combine_geometry.bank_elems();
     Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
@@ -359,7 +430,8 @@ public:
     // Shared Linear2 inputs; Linear1 reads original tokens
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
 
-    // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
+    // Per token/topk: rank [31:24], packed return row or producer block [23:0].
+    // LL probes the returned row in the active bank. UINT32_MAX masks the route.
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
 

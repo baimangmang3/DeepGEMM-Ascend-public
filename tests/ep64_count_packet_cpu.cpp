@@ -39,4 +39,8 @@ constexpr bool slot_capacity(uint32_t bs) {
 static_assert(slot_capacity(32) && slot_capacity(64) && slot_capacity(128) && slot_capacity(256));
 static_assert(slot_capacity(512) && slot_capacity(1024));
 
+constexpr layout::SourceSlot largest{layout::source_slot_word<true>(63, 1023, 1024)};
+static_assert(largest.rank() == 63 && largest.ordinal() == 1023 && largest.count() == 1024);
+static_assert(layout::source_slot_word<false>(63, 1023, 1024) == ((63u << 16) | 1023u));
+
 int main() {}
