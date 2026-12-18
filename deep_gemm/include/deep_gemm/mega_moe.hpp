@@ -4,6 +4,7 @@
 #endif
 
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_urma.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/dispatch_pair.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -102,8 +103,9 @@ constexpr IntraBlockEvent<1> kLinear1Full{0}, kLinear1Empty{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// AIV1: pull events 0–2; push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
+// AIV1: pull events 0–3 (3 in streaming, up to 4 in LL); push is limited by UB capacity and 32 BufferIDs
 constexpr uint32_t kNumPullStages = 3;
+constexpr uint32_t kNumPullStagesLL = 4;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
@@ -113,12 +115,12 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
 // AIV0/AIV1: reduce events 5–7, sentinel polling events 3–4, UB reuse, and output completion
 constexpr uint32_t kNumReduceStages = 2, kMaxReduceStages = 3;
-static_assert(kNumPullStages + kMaxReduceStages <= kNumPipeEvents);
+static_assert(kNumPullStagesLL + 1 + kMaxReduceStages <= kNumPipeEvents);
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kSentinelUBReady{3};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelFillDone{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{4};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
@@ -739,7 +741,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             bool speculative = false;
             uint32_t streak = 0;
         } pending{};
-        pending.speculative = true;
+        pending.speculative = comm::combine_sentinel_start_speculative(reduce.num_remaining_tokens, kPreloadStages);
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
@@ -755,6 +757,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 pending.meta_waiting = true;
             }
         }
+        // Release initial reduce input slots before queuing AIV0's inactive-bank reset stores:
+        // ub_sentinel_block [kSentinelStatusBytes, kSentinelHeaderBytes) is disjoint from ub_reduce_inputs,
+        // so prior pre-combine MTE3 stores are still fenced while first-token loads overlap bank reset.
+        static_assert(not kSentinel or kSentinelHeaderBytes <= kReduceBaseAddr, "Sentinel header overlaps reduce UB");
+        if constexpr (not kRMSNorm)
+            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         // The inactive bank belongs to the previous call. A smaller draft
         // must also rearm slots written by its target predecessor.
@@ -798,10 +806,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 }
             }
         }
-        if constexpr (not kRMSNorm)
-            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         const uint32_t num_shared_ready_cores = min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores);
+        const uint32_t max_idle_backoff = comm::combine_sentinel_max_idle_backoff(reduce.num_remaining_tokens, kPreloadStages);
+        const uint32_t shared_max_backoff = min(max_idle_backoff, 128u);
         uint32_t idle_backoff = 32u;
         // 这段包含轮询、预取和归约发射，不是纯等待。
         timer.start(AIV_FINAL_REDUCE_POLL);
@@ -811,7 +819,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 if (epilogue_done)
                     return true;
                 comm::backoff(idle_backoff);
-                idle_backoff = min(idle_backoff * 2u, 256u);
+                idle_backoff = min(idle_backoff * 2u, max_idle_backoff);
                 return false;
             }
             if constexpr (kConfig.num_shared_experts > 0) {
@@ -819,7 +827,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                     reduce.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0, num_shared_ready_cores);
                     if (not reduce.shared_output_ready) {
                         comm::backoff(idle_backoff);
-                        idle_backoff = min(idle_backoff * 2u, 128u);
+                        idle_backoff = min(idle_backoff * 2u, shared_max_backoff);
                         return false;
                     }
                     idle_backoff = 32u;
@@ -833,7 +841,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 return true;
             if (reduce.num_remaining_tokens == prev_rem) {
                 comm::backoff(idle_backoff);
-                idle_backoff = min(idle_backoff * 2u, 256u);
+                idle_backoff = min(idle_backoff * 2u, max_idle_backoff);
             } else {
                 idle_backoff = 32u;
             }
@@ -1595,27 +1603,73 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<float> ub_route_weights(1, STORE_BLOCK_M, ub_accum.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_output_sf(kNumOutputSFPairs, STORE_BLOCK_M, ub_route_weights.offset(1));
 
-    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
-    constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
-                                         ub_pull_token.offset(kNumPullStages));
+    constexpr uint32_t kPullSFAlignedElems = aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t);
+    constexpr uint32_t kPullStageBytes = kConfig.hidden * sizeof(float8_e4m3_t) + kPullSFAlignedElems * sizeof(int16_t);
+    constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
+    constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
+    static_assert(BLOCK_M % kNumAICores == 0);
+    constexpr uint32_t kMaxOwnedRowsPerBlock = BLOCK_M / kNumAICores;
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t kUrmaPushStages = 3;
+    using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t kBasePullEndAddr =
+        aligned(aligned(ub_output_sf.offset(kNumEpilogueStages) + kNumPullStages * kPullStageBytes, kNumUBAlignmentBytes) +
+                kConfig.num_ranks * static_cast<uint32_t>(sizeof(int64_t)), kNumUBAlignmentBytes) +
+        kNumUBAlignmentBytes;
+    constexpr uint32_t kBaseUrmaEndAddr =
+        aligned(aligned(kBasePullEndAddr + kUrmaPushStages * kConfig.hidden * static_cast<uint32_t>(sizeof(bfloat16_t)), uint32_t{32}) +
+                static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64}) +
+        (kCombineWqeRows + 1) * urma::kNumWQEBBBytes +
+        aligned(comm::kCombineMetaCacheMaxBlocks * kMaxOwnedRowsPerBlock * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes);
+    constexpr uint32_t kPullStages = comm::combine_urma_pull_stages(
+        kLowLatency, kNumPullStages, kNumPullStagesLL, kBaseUrmaEndAddr, kPullStageBytes, kPushUBEnd);
+#else
+    constexpr uint32_t kPullStages = kNumPullStages;
+#endif
+    static_assert(kPullEmpty.base + kPullStages <= kTokenMetaUBEmpty.base and kTokenMetaUBEmpty.base < kReduceEmpty.base,
+                  "Pull/reduce PipeEvent overlap");
 
-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
+    constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
+    constexpr ub_ptr<int16_t> ub_pull_sf(1, kPullSFAlignedElems, ub_pull_token.offset(kPullStages));
+
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullStages), kNumUBAlignmentBytes));
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
-    constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
-    constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
-    constexpr uint32_t num_push_stages_in_ub = (kPushUBEnd - ub_push_token.addr) / ub_push_token.size_per_stage();
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(kUrmaPushStages), uint32_t{32});
+    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
+    constexpr uint32_t wqe_end_addr = wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes;
+    static_assert(wqe_end_addr <= UBSizeBytes, "URMA WQE UB overflow");
+    // V0 Dispatch and Combine visit the same owned rows. Keep their routing metadata in UB.
+    constexpr uint32_t kCombineMetaCacheBlocks = comm::combine_urma_meta_cache_blocks(
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff, wqe_end_addr, kPushUBEnd, kMaxOwnedRowsPerBlock);
+#else
+    constexpr uint32_t kCombineMetaCacheBlocks = 0;
+#endif
+    constexpr uint32_t kCombineMetaCacheBytes = kCombineMetaCacheBlocks
+        ? aligned(kCombineMetaCacheBlocks * kMaxOwnedRowsPerBlock * static_cast<uint32_t>(sizeof(uint32_t)), kDataBlockBytes)
+        : 0;
+    [[maybe_unused]] constexpr ub_ptr<uint32_t> ub_src_metadata(
+        kCombineMetaCacheBlocks ? kCombineMetaCacheBlocks : 1,
+        kMaxOwnedRowsPerBlock,
+        kPushUBEnd - kCombineMetaCacheBytes);
+    constexpr uint32_t num_push_stages_in_ub = (kPushUBEnd - kCombineMetaCacheBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
     constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
-        3;
+        kUrmaPushStages;
 #else
         kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+#endif
+    static_assert(num_push_stages >= kNumPushStagesWithEarlyReduce, "AIV1 push stage overflow");
+    static_assert(ub_push_token.offset(num_push_stages) <= kPushUBEnd - kCombineMetaCacheBytes, "AIV1 push/meta UB overlap");
+#if DEEP_GEMM_COMBINE_URMA
+    static_assert(wqe_end_addr <= kPushUBEnd - kCombineMetaCacheBytes, "URMA WQE/meta UB overlap");
 #endif
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
@@ -1629,7 +1683,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+    notify<PIPE_MTE3, PIPE_MTE2, kPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
     const uint64_t active_bank_elems = active_bank * kWorkspace.combine_bank_elems;
@@ -1643,22 +1697,29 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
-    using JettyState = urma::State<kConfig.num_ranks>;
-    constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
-    constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
+    static_assert(kMaxOwnedRowsPerBlock <= 32, "URMA local_row_mask assumes <= 32 owned rows per block");
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
-    urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+    // Use kSyncFlush=true so each submit_urma drains SQ WQE DMA once via kCombineWqeDone (no redundant kCommDone wait).
+    urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone, true> jetty(
+        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
+    jetty.begin_init(urma_channels, core_idx, jetty_cache_gm);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
-    const uint32_t initial_urma_head = jetty_state->head;
+    uint32_t initial_urma_head = 0;
+    bool jetty_ready = false;
     uint32_t num_nop_wqes = 0;
     bool has_unsignaled = false;
-    assert(jetty_state->completed == jetty_state->completions);
     uint32_t send_trace = MAX_DYNAMIC_ITER;
+    const auto ensure_jetty_ready = [&]() __aicore__ {
+        if (jetty_ready)
+            return;
+        jetty.finish_init();
+        initial_urma_head = jetty_state->head;
+        assert(jetty_state->completed == jetty_state->completions);
+        jetty_ready = true;
+    };
     const auto retire_urma = [&]() __aicore__ {
         uint32_t trace = MAX_DYNAMIC_ITER;
         if constexpr (kTimer)
@@ -1669,9 +1730,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         timer.finish(AIV_COMBINE_CQE_WAIT, trace);
         jetty_state->start_head = jetty_state->head;
     };
-    const auto submit_urma = [&](bool signal = false) __aicore__ {
+    const auto submit_urma = [&](bool signal = false) __aicore__ -> bool {
         if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
-            return;
+            return false;
         // A checkpoint-only batch also constructs a WQE and rings a doorbell.
         if constexpr (kTimer && kConfig.num_ranks > 1)
             if (jetty.num_written_wqes == 0)
@@ -1692,12 +1753,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else {
             has_unsignaled = true;
         }
-        jetty.flush_stage();
-        // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
-        notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
-        jetty.commit();
+        // Wait for WQE DMA completion via kCombineWqeDone, ring doorbell, and persist sq_head only on signaled batches.
+        const bool mte3_drained = jetty.flush_stage();
+        jetty.commit(signal);
         timer.finish(AIV_COMBINE_URMA_SEND, send_trace);
+        return mte3_drained;
     };
 #endif
 
@@ -1800,7 +1860,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
                         buffer, v4_group * kLocalExperts + pull.expert.local_expert_idx));
                     const uint32_t row = expert_m_begin + pull.m_idx_in_block - rows.expert_group_begin;
-                    pull.src_m_idx = static_cast<uint64_t>(row) * pull.src_m_stride % pull.src_count;
+                    pull.src_m_idx = comm::dispatch_staggered_src_m_idx(row, rank_idx, pull.src_m_stride, pull.src_count);
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
             } else {
@@ -1814,7 +1874,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         pull.src_rank_idx = pull.src_first_rank;
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
-                pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
+                pull.src_m_idx = comm::dispatch_staggered_src_m_idx(expert_m_begin + core_idx, rank_idx, pull.src_m_stride, pull.src_count);
                 if (pull.src_rank_idx != pull.src_first_rank and
                     pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = pull.src_first_rank;
@@ -1864,7 +1924,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
                 if constexpr (kConfig.num_input_sf_pairs * sizeof(int16_t) % kNumUBAlignmentBytes == 0) {
                     if (pull.pool_block_idx < num_first_wave_blocks and
-                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kNumPullStages) and
+                        dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kPullStages) and
                         pull.src_m_step != 0 and
                         dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx] - pull.src_prefix)) {
                         const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
@@ -1896,7 +1956,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t rows = src_token_stride != 0 ? 2 : 1;
             const uint32_t src_stride = rows == 2 ? src_token_stride : 1;
             const uint32_t dst_stride = rows == 2 ? kNumAICores : 1;
-            pull.stage_idx = (stage_idx + rows) % kNumPullStages;
+            pull.stage_idx = (stage_idx + rows) % kPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
                 dispatch_rows += rows;
@@ -1943,15 +2003,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
 
-            const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
+            const auto store_route = [&](uint32_t row_in_block, uint64_t dst, uint64_t metadata) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
+                const uint32_t packed_src_metadata = static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
-                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                if constexpr (kCombineMetaCacheBlocks > 0) {
+                    if (pull.pool_block_idx < kCombineMetaCacheBlocks) {
+                        ub_src_metadata.ptr()[pull.pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores] = packed_src_metadata;
+                        return;
+                    }
+                }
+                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), packed_src_metadata);
             };
-            store_route(pool_m_idx, token_metadata);
+            store_route(m_idx_in_block, pool_m_idx, token_metadata);
             if (rows == 2)
-                store_route(pool_m_idx + kNumAICores, second_metadata);
+                store_route(m_idx_in_block + kNumAICores, pool_m_idx + kNumAICores, second_metadata);
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
@@ -1984,8 +2051,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     EpilogueState epi{.expert = {.rank_idx = rank_idx}};
 
-    // Process Linear1 rows or wait for Linear2 stores
-    const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
+    // Process Linear1 rows or wait for Linear2 stores; returns true when a Linear1 SwiGLU step progressed.
+    const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> bool {
         if (epi.phase == sched::BlockPhase::kNone)
             epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready, phase0_blocks, buffer);
@@ -2005,7 +2072,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
-            return;
+            return false;
         // Prioritize initial pull and routed pushes over shared epilogue in low-latency mode,
         // without starving multi-wave shared Linear1 credits or spinning idle while V5 waits for metadata.
         const uint32_t active_routed_blocks = lag_enabled ? lag_split :
@@ -2016,11 +2083,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms;
         if (kLowLatency and ((epi.phase == sched::BlockPhase::kSharedLinear1 and can_pull_now and not shared_l1_needs_credit and pull.pool_block_idx < first_pull_end) or
                            (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
-            return;
+            return false;
 
         // Issued tasks still need their FIX completion event
         if (epi.m_idx_in_block == 0 and asc_load_dev(num_issued_gemms_ptr) == epi.num_completed_gemms)
-            return;
+            return false;
 
         const bool is_shared = epi.phase == sched::BlockPhase::kSharedLinear1 or epi.phase == sched::BlockPhase::kSharedLinear2;
         const bool is_linear1 = epi.phase == sched::BlockPhase::kLinear1 or epi.phase == sched::BlockPhase::kSharedLinear1;
@@ -2038,7 +2105,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                         num_shared_m_blocks + pool_block_idx - kConfig.get_num_ring_blocks(),
                                                         kConfig.get_num_linear2_n_blocks()))
-                return;
+                return false;
 
 #if DEEP_GEMM_NATIVE_A4
             const uint32_t valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M)
@@ -2102,7 +2169,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             notify_intra_block<PIPE_MTE3, 1>(kLinear1Empty, stage_idx);
 
             if (epi.m_idx_in_block != epi.valid_m)
-                return;
+                return true;
             epi.m_idx_in_block = 0;
 #endif
         }
@@ -2128,6 +2195,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 publish_block_progress(layout::kLinear2Ready, 0);
         }
         epi.phase = sched::BlockPhase::kNone;
+        return is_linear1;
     };
 
     struct CombinePushState {
@@ -2140,7 +2208,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
     // Send BF16 rows
-    const auto advance_combine_push = [&]() __aicore__ {
+    const auto advance_combine_push = [&](uint32_t push_limit) __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
@@ -2148,11 +2216,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 kConfig.get_num_linear2_n_blocks())) {
 #if DEEP_GEMM_COMBINE_URMA
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (jetty.num_written_wqes >= overlap_rows)
+            if (jetty_ready and jetty.num_written_wqes >= overlap_rows)
                 submit_urma();
 #endif
             return;
         }
+#if DEEP_GEMM_COMBINE_URMA
+        ensure_jetty_ready();
+#endif
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx) {
@@ -2166,19 +2237,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
+        const auto load_combine_metadata = [&](uint32_t row_in_block) __aicore__ -> uint32_t {
+            if constexpr (kCombineMetaCacheBlocks > 0) {
+                if (pool_block_idx < kCombineMetaCacheBlocks)
+                    return ub_src_metadata.ptr()[pool_block_idx * kMaxOwnedRowsPerBlock + row_in_block / kNumAICores];
+            }
+            return asc_load_dev(src_metadata_base + row_in_block);
+        };
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            const uint32_t m_idx_in_block = push.m_idx_in_block;
-            push.m_idx_in_block += kNumAICores;
-            const uint32_t stage_idx = push.stage_idx;
-            if (++ push.stage_idx == num_push_stages)
-                push.stage_idx = 0;
-            const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
-            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
-            const auto src = src_block + m_idx_in_block * kConfig.hidden;
-            const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
-            if (jetty.has_peer(dst_rank_idx)) {
+        // Burst all owned rows of the ready block into URMA WQEs with rank-staggered peer ordering,
+        // and defer any self-rank local MTE2/MTE3 copies until remote WQEs are queued/submitted.
+        const uint32_t first_row = push.m_idx_in_block;
+        const uint32_t owned_rows = comm::combine_urma_owned_rows(first_row, push.valid_m, kNumAICores);
+        uint32_t local_row_mask = 0;
+        if (owned_rows > 0) {
+            const uint32_t perm_stride = comm::combine_urma_perm_stride(owned_rows);
+            uint32_t perm_idx = comm::combine_urma_perm_start(rank_idx, pool_block_idx, owned_rows);
+            for (uint32_t k = 0; k < owned_rows; ++ k) {
+                const uint32_t row_ord = perm_idx;
+                perm_idx += perm_stride;
+                if (perm_idx >= owned_rows)
+                    perm_idx -= owned_rows;
+                const uint32_t m_idx_in_block = first_row + row_ord * kNumAICores;
+                const uint32_t combine_metadata = load_combine_metadata(m_idx_in_block);
+                const uint32_t dst_rank_idx = combine_metadata >> 24;
+                if (not jetty.has_peer(dst_rank_idx)) {
+                    local_row_mask |= 1u << row_ord;
+                    continue;
+                }
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
@@ -2189,15 +2276,100 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         send_trace = timer.begin(AIV_COMBINE_URMA_SEND);
                     jetty.begin_stage(jetty_state->head);
                 }
+                const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+                const auto src = src_block + m_idx_in_block * kConfig.hidden;
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma(false);
-                continue;
             }
-#endif
+        }
+
+        push.m_idx_in_block = core_idx;
+        ++ push.pool_block_idx;
+
+        const bool is_window_end = (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
+            (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
+            push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
+                buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks);
+        // Submit remote WQEs immediately if the next block is not ready yet so doorbell fires
+        // before advance_epilogue can stall on kLinear2Full or local self-rank MTE3 copies.
+        // Skip per-block early submit at BS<=32 (<=1 row/core/block) to avoid extra MTE3 sync drains.
+        if (comm::combine_urma_allow_early_submit(num_tokens) and not is_window_end and
+            jetty.num_written_wqes >= overlap_rows and
+            push.pool_block_idx < push_limit and
+            not comm::is_block_ready<kWorkspace>(
+                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+                kConfig.get_num_linear2_n_blocks())) {
+            submit_urma(false);
+        }
+
+        for (uint32_t m = local_row_mask; m != 0; m &= m - 1u) {
+            const uint32_t row_ord = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
+            const uint32_t m_idx_in_block = first_row + row_ord * kNumAICores;
+            const uint32_t stage_idx = push.stage_idx;
+            if (++ push.stage_idx == num_push_stages)
+                push.stage_idx = 0;
+            const uint32_t combine_metadata = load_combine_metadata(m_idx_in_block);
+            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+            const auto src = src_block + m_idx_in_block * kConfig.hidden;
+            const uint32_t dst_rank_idx = combine_metadata >> 24;
+
+            if constexpr (kTimer)
+                if (combine_rows++ == 0)
+                    combine_start = asc_get_system_cycle();
+            asc_lock(PIPE_MTE2, stage_idx);
+            copy_gm_to_ub(ub_push_token[stage_idx], src,
+                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+            asc_unlock(PIPE_MTE2, stage_idx);
+
+            const auto dst = layout::SymBuffer::map(
+                kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
+                dst_rank_idx, ub_offsets.ptr());
+
+            asc_lock(PIPE_MTE3, stage_idx);
+            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
+                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            asc_unlock(PIPE_MTE3, stage_idx);
+        }
+
+        if constexpr (kTimer) {
+            if (combine_rows != 0) {
+                timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
+                               0, v4_mixed ? v4_pass : 0);
+                combine_rows = 0;
+            }
+        }
+        if (is_window_end) {
+            submit_urma(true);
+            retire_urma();
+            // Cores without peer flags still publish their local window contribution.
+            uint32_t progress_trace = MAX_DYNAMIC_ITER;
+            if constexpr (kTimer && !kSentinel)
+                if (core_idx >= kConfig.num_ranks)
+                    progress_trace = timer.begin(AIV_COMBINE_MTE_PREFIX);
+            publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+            if constexpr (kTimer && !kSentinel) {
+                if (core_idx >= kConfig.num_ranks) {
+                    timer.finish(AIV_COMBINE_MTE_PREFIX, progress_trace);
+                    timer.observe_tag(AIV_COMBINE_MTE_PREFIX, progress_trace, push.pool_block_idx, true);
+                }
+            }
+        }
+#else
+        (void)push_limit;
+        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+            const uint32_t m_idx_in_block = push.m_idx_in_block;
+            push.m_idx_in_block += kNumAICores;
+            const uint32_t stage_idx = push.stage_idx;
+            if (++ push.stage_idx == num_push_stages)
+                push.stage_idx = 0;
+            const uint32_t combine_metadata = load_combine_metadata(m_idx_in_block);
+            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+            const auto src = src_block + m_idx_in_block * kConfig.hidden;
+            const uint32_t dst_rank_idx = combine_metadata >> 24;
 
             if constexpr (kTimer)
                 if (combine_rows++ == 0)
@@ -2235,10 +2407,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
-#if DEEP_GEMM_COMBINE_URMA
-                submit_urma(true);
-                retire_urma();
-#endif
                 // Cores without peer flags still publish their local window contribution.
                 uint32_t progress_trace = MAX_DYNAMIC_ITER;
                 if constexpr (kTimer && !kSentinel)
@@ -2253,6 +2421,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
             }
         }
+#endif
     };
 
     // All ones marks final routed combine completion; cores without peers start finished
@@ -2288,12 +2457,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     const auto drain_group = [&]() __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
-        submit_urma(true);
+        ensure_jetty_ready();
+        const bool mte3_drained = submit_urma(true);
         retire_urma();
-#endif
+        if (not mte3_drained) {
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        }
+#else
         // Dispatch 的 MTE2 读通过 MTE3 写入 ring。这里收完该核的 MTE3 和 URMA CQ。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
+#endif
         asc_sync_data_barrier(DSB_DDR);
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3) {
             // 每个 AIV1 到达一次，零行 owner 也参与。AIC 在所有本地读者退出后清零。
@@ -2368,7 +2543,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
-        advance_epilogue(not kLowLatency);
+        const bool swiglu_progressed = advance_epilogue(not kLowLatency);
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {
@@ -2404,10 +2579,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
+        // Prioritize active Linear1 SwiGLU over Combine Push to reduce GMM2 waits on kLinear1Ready.
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
-        if (metadata_ready and push.pool_block_idx < push_limit and
+        if (not (kLowLatency and swiglu_progressed) and metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
-            advance_combine_push();
+            advance_combine_push(push_limit);
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
@@ -2416,6 +2592,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
             if (not progressed) {
+#if DEEP_GEMM_COMBINE_URMA
+                // Finish async warm-cache Jetty init during the first idle poll for free.
+                if (not jetty_ready) {
+                    ensure_jetty_ready();
+                    return false;
+                }
+#endif
                 if (kSentinel and epi.phase == sched::BlockPhase::kSharedLinear2 and
                     asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {
                     close_sched_poll();
@@ -2436,8 +2619,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
-    submit_urma(true);
-    wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
+    ensure_jetty_ready();
+    const bool mte3_drained = submit_urma(true);
     const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
@@ -2447,11 +2630,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if (epi.phase == sched::BlockPhase::kNone)
         advance_epilogue(true);
     // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
-    // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
-    const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
-    notify<PIPE_MTE3, PIPE_S>(kCommDone);
-    wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+    // Skip redundant kCommDone wait when submit_urma(true) already drained PIPE_MTE3 (SharedLinear2 uses PIPE_S only).
+    if (not mte3_drained) {
+        const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+    }
     uint32_t final_cq_trace = ~0u;
     auto urma_drain = urma::DrainState::capture(jetty_state);
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
