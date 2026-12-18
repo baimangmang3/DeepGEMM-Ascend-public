@@ -20,6 +20,24 @@ constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layou
 constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
+// The target and speculative draft share one registered allocation in EP64 decode.
+template <bool NativeA4>
+constexpr bool check_shared_combine_layout() {
+    constexpr layout::Workspace target{{64, 384, 1, 1024, 6, 5120, 2304, layout::PodUnionSync::kOff, NativeA4}};
+    constexpr layout::Workspace draft{{64, 128, 1, 1024, 3, 5120, 2304, layout::PodUnionSync::kOff, NativeA4},
+                                      target.num_max_progress_blocks, target.combine_geometry};
+    constexpr auto combine_end = target.combine_input.offset + 2 * target.combine_bank_elems * sizeof(uint16_t);
+    static_assert(draft.combine_input.offset == target.combine_input.offset);
+    static_assert(draft.combine_bank_elems == target.combine_bank_elems);
+    static_assert(draft.input.acts.data.offset >= combine_end && draft.shared_output.offset >= combine_end);
+    static_assert(target.input.acts.data.offset >= combine_end && target.shared_output.offset >= combine_end);
+    static_assert(draft.x_A4.offset >= combine_end && draft.x_A4_sf.offset >= combine_end);
+    static_assert(target.x_A4.offset >= combine_end && target.x_A4_sf.offset >= combine_end);
+    return draft.num_aligned_bytes <= target.num_aligned_bytes;
+}
+static_assert(check_shared_combine_layout<false>());
+static_assert(check_shared_combine_layout<true>());
+
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
 static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);
@@ -381,9 +399,14 @@ static void test_global_slots() {
 // leave stale payloads in compact rows between TopK-major capacity strides.
 static void test_return_bank_reset() {
     constexpr uint32_t capacity = 1024, topk = 6;
+    constexpr layout::CombineGeometry reserve{topk, capacity, 5120};
+    static_assert(reserve.retired_tokens(128, 512, 5120, true) == capacity);
+    static_assert(reserve.retired_tokens(256, capacity, 4096, true) == capacity);
+    static_assert(reserve.retired_tokens(0, 512, 5120, true) == 0);
+    static_assert(reserve.retired_tokens(128, capacity, 5120, true) == (128u | layout::kPackedReturnBank));
     for (uint32_t tokens : {0u, 1u, 32u, 257u, capacity}) {
         for (bool packed : {false, true}) {
-            const uint32_t retired = tokens | (packed ? layout::kPackedReturnBank : 0);
+            const uint32_t retired = reserve.retired_tokens(tokens, capacity, 5120, packed);
             std::vector<uint32_t> resets(capacity * topk);
             for (uint32_t slot = 0; slot < topk; ++slot)
                 for (uint32_t t = 0; t < tokens; ++t)

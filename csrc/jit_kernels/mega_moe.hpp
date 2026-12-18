@@ -31,41 +31,39 @@ struct MegaMoEArgs {
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
-    const auto num_local_experts = config.num_experts / config.num_ranks;
-    bool is_low_latency = false;
-    if (args.low_latency.has_value()) {
-        is_low_latency = args.low_latency.value();
-        if (is_low_latency)
-            DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
-    } else {
-        // Derive a cross-rank-consistent default from registered capacity.
-        const auto num_expected_m_blocks = num_local_experts *
-            ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
-                     uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M);
-        is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
-                         num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
-    }
+    // Select one schedule for the entire group, including ranks with zero local tokens.
+    // LL's per-expert fast metadata has a fixed capacity; larger prefill buffers use HT.
+    const bool is_low_latency = args.low_latency.value_or(
+        args.urma_channels != nullptr and
+        config.num_max_tokens_per_rank <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
+    if (is_low_latency)
+        DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
+    DJ_HOST_ASSERT(!is_low_latency or (mega_moe::layout::supports_combine_urma(config.num_ranks) and
+                                      args.urma_channels != nullptr and args.urma_rows != nullptr),
+                   "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     const auto code = std::format(R"(
+#define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_PACKED_COMBINE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
-        args.urma_channels != nullptr ? 1 : 0,
-        args.urma_channels && mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        is_low_latency and mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz);
+        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), interleave_nz,
+        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
-    if (args.urma_channels != nullptr)
+    if (is_low_latency)
         options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code, options);
@@ -77,7 +75,7 @@ static void __instantiate() {{
     if (args.before_launch)
         args.before_launch();
     const auto stream = get_current_npu_stream();
-    if (args.urma_channels != nullptr) {
+    if (is_low_latency) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                     args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
