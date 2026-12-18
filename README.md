@@ -210,6 +210,8 @@ deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
 
 EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
+低延迟 URMA V0 按每卡实际 token 数选择合包。BS 128–512（含两端）时，同一专家、目的 rank 和 M-block 内的连续 BF16 行可合并为一条 WRITE，每包最多四行。BS 128–256 每个 WQE 敲一次 doorbell，BS 257–512 每两个 WQE 敲一次，完成边界提交尾批。其他 BS 逐行发送。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
