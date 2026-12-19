@@ -247,7 +247,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
     Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
-    Non-LL uses MTE. Other group sizes support non-LL only.
+    HT uses URMA V0 Combine with prepared channels on these group sizes,
+    and falls back to MTE otherwise. Other group sizes support HT only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """

@@ -208,7 +208,7 @@ deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
+EP64 低延迟模式对全部 BS 使用 URMA V0。HT 模式在 EP8/16/32/64 且 URMA 通道就绪时使用 URMA V0 Combine，其余情况使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 

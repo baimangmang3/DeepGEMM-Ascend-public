@@ -111,7 +111,7 @@ routed_w1, routed_w2 = buf.transform_weights(raw_w1, raw_w2)
 shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
 ```
 
-**每次前向。** 将 mHC 和 Gate 的结果写入本次使用的 buffer。所有 rank 在 decode 时传 `low_latency=True`，显式 LL 与自动判定为 LL 的调用都使用 URMA V0。省略 `low_latency` 时，已准备通道且注册容量不超过 4096 行的 buffer 默认进入 LL；同一组按注册容量统一决策，支持范围内不按 BS 或本地专家数切换通信方式。显式 LL 如果拓扑不支持或通道未就绪会报错。Prefill 可传 `low_latency=False` 使用 MTE。
+**每次前向。** 将 mHC 和 Gate 的结果写入本次使用的 buffer。所有 rank 在 decode 时传 `low_latency=True`，显式 LL 与自动判定为 LL 的调用都使用 URMA V0。省略 `low_latency` 时，已准备通道且注册容量不超过 4096 行的 buffer 默认进入 LL；同一组按注册容量统一决策，支持范围内不按 BS 或本地专家数切换通信方式。显式 LL 如果拓扑不支持或通道未就绪会报错。Prefill 可传 `low_latency=False` 使用 HT 调度。EP8/16/32/64 的 URMA 通道就绪时，HT Combine 使用 URMA V0，否则使用 MTE。HT 的 `AIV_COMBINE_CQE_WAIT` 区间包含等待完成期间并行执行的 Dispatch 和 SwiGLU，不能直接作为阻塞时间。
 
 ```python
 quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
