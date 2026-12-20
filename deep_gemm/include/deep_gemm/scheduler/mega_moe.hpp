@@ -5,6 +5,12 @@
 
 namespace deep_gemm::mega_moe::sched {
 
+#if defined(DEEP_GEMM_FLASH_WAVE) && DEEP_GEMM_FLASH_WAVE
+constexpr bool kFlashWave = true;
+#else
+constexpr bool kFlashWave = false;
+#endif
+
 // kNone means no current task; kDone means the schedule is exhausted
 enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSharedLinear2, kDone};
 
@@ -113,7 +119,7 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kRemap = kFlashWave>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
@@ -183,8 +189,18 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
+        // Replay the same permutation on compute, weight and epilogue pipelines.
+        uint32_t wave_core = local_core_idx;
+        if constexpr (kRemap && kLowLatency && kNumAICoresPerDomain == 16) {
+            if (phase == BlockPhase::kLinear1 && l1_base == 0 && num_l1_tasks >= kNumAICoresPerDomain) {
+                if (local_core_idx == 2 || local_core_idx == 3)
+                    wave_core += 6;
+                else if (local_core_idx == 8 || local_core_idx == 9)
+                    wave_core -= 6;
+            }
+        }
         const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
+            (wave_core + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
         state.task_base[phase_idx] += kNumAICoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
