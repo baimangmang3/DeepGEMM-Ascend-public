@@ -15,19 +15,92 @@ constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 
+constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
+    return num_ranks == 8 or num_ranks == 16 or num_ranks == 32 or num_ranks == 64;
+}
+
 using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
+// Fixed per-core URMA Jetty state cache slot (aligned to 128B L2 sectors; covers up to 64 ranks)
+constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
+constexpr uint32_t kDispatchWarpSize = 32;
+constexpr uint32_t kDispatchWarps = kNumDispatchThreads / kDispatchWarpSize;
 
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
+// EP64 small-batch Count + Q, indexed in 32-bit words. Keep the bank offsets
+// independent of expert count and capacity so draft views can share a root.
+constexpr uint32_t kPacketRanks = 64, kPacketMaxTokens = 1024;
+constexpr uint32_t kFirstPacketWords = kPacketMaxTokens + kL2SectorBytes / sizeof(uint32_t);
+static_assert(kFirstPacketWords >= 1 + kPacketMaxTokens);
+constexpr __aicore__ __attribute__((always_inline)) uint32_t first_packet_idx(uint32_t bank, uint32_t src) {
+    return (bank * kPacketRanks + src) * kFirstPacketWords;
+}
+
+// EP64 source table: ordinal [15:0], rank [21:16], count - 1 [31:22].
+// Only packed dispatch needs peer bounds. Reuse the spare bits of the original word.
+static_assert(kPacketRanks == 64 && kPacketMaxTokens <= 1024);
+struct SourceSlot {
+    uint32_t word;
+    __aicore__ constexpr uint32_t rank() const { return (word >> 16) & (kPacketRanks - 1); }
+    __aicore__ constexpr uint32_t ordinal() const { return word & 0xffffu; }
+    __aicore__ constexpr uint32_t count() const { return (word >> 22) + 1; }
+};
+
+template <bool Packed>
+__aicore__ constexpr __attribute__((always_inline)) uint32_t source_slot_word(
+        uint32_t rank, uint32_t ordinal, uint32_t count) {
+    return (rank << 16) | ordinal | (Packed ? (count - 1) << 22 : 0u);
+}
+
+// Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
+constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
+constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
+constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
+
+// URMA LL uses at most 4096 tokens and 32 routes/token. Keep the arrival
+// bit free in fast metadata. Routed metadata also carries a 0..4 row count.
+constexpr uint32_t kReturnTokenBits = 12, kReturnRowBits = 17, kReturnBatch = 4;
+// Source ranks independently select their return layout from the local batch size.
+constexpr uint32_t kCompactRoute = 1u << (kReturnTokenBits + kReturnRowBits);
+// In producer-local metadata the high bit marks a row carrying a packet length.
+// URMA supports up to 64 ranks, leaving this bit free in the rank byte.
+constexpr uint32_t kGroupedRows = 1u << 31;
+constexpr uint32_t kReturnRowMask = (1u << kReturnRowBits) - 1;
+static_assert(kNumFastSrcSlotsPerExpert == (1u << kReturnTokenBits));
+static_assert(kNumFastSrcSlotsPerExpert * 32 <= (1u << kReturnRowBits));
+static_assert(kReturnTokenBits + kReturnRowBits < 31 && kReturnRowBits + 3 <= 24);
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t pack_return_route(uint32_t token, uint32_t row) {
+    return kCompactRoute | token | (row << kReturnTokenBits);
+}
+__aicore__ constexpr uint32_t return_token(uint32_t route) {
+    return route & (kNumFastSrcSlotsPerExpert - 1);
+}
+constexpr uint32_t return_batch_width(uint32_t num_tokens) {
+    return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
+}
+
+template <uint32_t Width>
+__aicore__ constexpr uint32_t return_batch_rows(uint32_t offset, uint32_t remaining) {
+    return offset % Width ? 0 : (remaining < Width ? remaining : Width);
+}
+
+// Retire the layout with the length: the next launch can change backend or BS.
+constexpr uint32_t kPackedReturnBank = 1u << 31;
+__aicore__ constexpr uint64_t reset_row(uint32_t previous, uint32_t capacity, uint32_t slot, uint32_t token) {
+    const uint32_t stride = previous & kPackedReturnBank ? (previous & ~kPackedReturnBank) : capacity;
+    return static_cast<uint64_t>(slot) * stride + token;
+}
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -35,6 +108,7 @@ enum ProgressStage : uint32_t {
     kLinear1Ready,  // Quantized Linear2 inputs ready
     kLinear2Ready,  // BF16 expert outputs ready
     kCombineSent,   // AIV1 MTE3 stores have completed a producer prefix
+    kLinear1SecondReady,
     kNumProgressStages
 };
 
@@ -42,6 +116,38 @@ enum ProgressStage : uint32_t {
 template <typename lhs_t, typename rhs_t>
 static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltype(value + divisor) {
     return (value + divisor - 1) / divisor;
+}
+
+constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
+
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5};
+constexpr uint32_t kPodFixedMSchedule = 1, kPodLagSchedule = 2;
+
+// V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
+struct ExpertBlockRows { uint32_t begin, end; };
+static constexpr __aicore__ __attribute__((always_inline)) ExpertBlockRows get_expert_block_rows(
+    uint32_t tokens, uint32_t blocks, uint32_t block) {
+    const uint32_t fracs = (tokens + FRAC_MN - 1) / FRAC_MN;
+    const uint32_t per_block = fracs / blocks;
+    const uint32_t larger = fracs % blocks;
+    const uint32_t begin = (block * per_block + (block < larger ? block : larger)) * FRAC_MN;
+    const uint32_t end = begin + (per_block + (block < larger)) * FRAC_MN;
+    return {begin, end < tokens ? end : tokens};
+}
+
+constexpr uint32_t kPodUnionMixed = 2;
+enum class PodLagPhase : uint32_t { kD1, kD2, kC1, kC2 };
+struct PodLagLimits { uint32_t pull, push; };
+static constexpr __aicore__ __attribute__((always_inline)) PodLagLimits get_pod_lag_limits(PodLagPhase phase, uint32_t split, uint32_t blocks) {
+    if (phase == PodLagPhase::kD1)
+        return {split, split};
+    if (phase == PodLagPhase::kD2)
+        return {blocks, 0};
+    return {blocks, phase == PodLagPhase::kC1 ? split : blocks};
+}
+static constexpr __aicore__ __attribute__((always_inline)) uint32_t get_pod_union_traffic(
+    ExpertBlockRows rows, uint32_t split, uint32_t first_group) {
+    return rows.end <= split ? first_group : (rows.begin >= split ? first_group ^ 1u : kPodUnionMixed);
 }
 
 // Fixed shape and registered token capacity
@@ -53,6 +159,11 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool native_a4 = false;
+
+    const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
+    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -65,12 +176,35 @@ struct Config {
     const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
     const uint64_t num_full_pool_rows = get_num_max_m_blocks() * BLOCK_M;
 
+    // Each metadata core owns two whole ranks. One warp publishes both
+    // ranks' standalone counts. LL routes each token at most once per expert.
+    constexpr __aicore__ bool supports_slot_table() const {
+        if (num_ranks != kPacketRanks || num_ranks != 2 * kNumAICores ||
+            num_experts == 0 || num_experts > kNumMaxExperts || num_experts % num_ranks != 0 ||
+            num_max_tokens_per_rank > kPacketMaxTokens || num_src_slots_per_expert > 65536 ||
+            pod_union_sync != PodUnionSync::kOff || native_a4)
+            return false;
+        const uint32_t local_experts = 2 * (num_experts / num_ranks);
+        const uint64_t scratch = (uint64_t{local_experts} * num_max_tokens_per_rank + num_experts) *
+                                 sizeof(uint32_t) + (num_ranks + 4) * sizeof(int64_t);
+        return local_experts <= kDispatchWarpSize && scratch <= UBSizeBytes;
+    }
+
+    // Reserve the last warp for counts. A second wave of route stores can
+    // reuse these warps after the two first-expert packets have been sent.
+    constexpr __aicore__ uint32_t second_packet_warp() const {
+        const uint32_t per_rank = num_experts / num_ranks;
+        return per_rank < kDispatchWarps - 1 ? per_rank : 1u;
+    }
+
     // Size from the registered limit, not active T
     const uint64_t num_ring_rows = static_cast<uint64_t>(get_num_ring_blocks()) * BLOCK_M;
 
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
+
+    constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -82,7 +216,7 @@ struct Config {
         const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
         const uint32_t ll_tokens = num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert;
         const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, BLOCK_M / 2);
-        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + num_experts / num_ranks;
+        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_phases ? 2 : 1) * (num_experts / num_ranks);
     }
 
     template <bool kLowLatency>
@@ -121,6 +255,17 @@ struct Config {
 
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
         return slot_idx * num_max_tokens_per_rank + token_idx;
+    }
+
+    template <bool kLowLatency>
+    constexpr __aicore__ uint32_t get_combine_window_end(uint32_t block, uint32_t total_blocks, uint32_t phase0_blocks) const {
+        const uint32_t end = aligned(block + 1, kNumCompletionMBlocks);
+        // AIC 回绕和 AIV1 归还源槽共用结束点。相位内的尾窗可以提前收口。
+        if (pod_union_phases or not kLowLatency) {
+            const uint32_t limit = pod_union_phases and block < phase0_blocks ? phase0_blocks : total_blocks;
+            return end < limit ? end : limit;
+        }
+        return end;
     }
 
     constexpr __aicore__ uint32_t get_ring_block_idx(uint32_t pool_block_idx) const {
@@ -168,7 +313,34 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, reserved;
+    uint64_t epoch, num_experts, metadata_end, prev_tokens;
+};
+
+struct CombineGeometry {
+    uint32_t topk, tokens, hidden;
+
+    // A view with a different pitch can dirty rows beyond the usual slot
+    // prefixes. The next launch must then rearm the entire reserved bank.
+    constexpr __aicore__ uint32_t retired_tokens(uint32_t count, uint32_t capacity,
+                                                uint32_t row_hidden, bool packed) const {
+        if (count == 0)
+            return 0;
+        if (capacity != tokens || row_hidden != hidden)
+            return tokens;
+        return packed ? count | kPackedReturnBank : count;
+    }
+
+    // Low word describes the producer layout for every consumer. A small
+    // EP64 consumer can reset the contiguous high-word extent in one pass.
+    constexpr __aicore__ uint64_t retired_extent(uint32_t count, uint32_t capacity, uint32_t row_hidden,
+                                                bool packed, bool small_reset) const {
+        const uint64_t rows = small_reset && count ? uint64_t{topk} * (packed ? count : capacity) : 0;
+        return (rows << 32) | retired_tokens(count, capacity, row_hidden, packed);
+    }
+
+    constexpr __aicore__ uint64_t bank_elems() const {
+        return static_cast<uint64_t>(topk) * tokens * hidden;
+    }
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -188,9 +360,13 @@ public:
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
+        uint32_t data_row_stride;
+        uint32_t sf_row_stride;
+
+        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t pack = 1):
             data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
-            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes},
+            data_row_stride(num_cols / pack), sf_row_stride(ceil_div(num_cols, MX_SF_DIVISOR)) {}
     };
 
     Config config;
@@ -201,11 +377,28 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
+    // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
+    Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
-    Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
+    Buffer<uint32_t> first_packets{next_offset,
+        config.num_ranks == kPacketRanks ? 2 * kPacketRanks * kFirstPacketWords : 0, kL2SectorBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
+    // Payload doubles as a readiness flag. Keep both banks outside the
+    // shape-dependent scratch that target and draft views may overwrite.
+    // Packed LL returns occupy a compact prefix of the same reserved bank.
+    CombineGeometry combine_geometry;
+    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
+    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+
+    // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
+    // 高位为流量组，低 24 位为当前连续段的结束 block。
+    Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -219,7 +412,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, config.num_experts / config.num_ranks, kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
@@ -234,6 +427,7 @@ public:
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
 
+
     struct {
         FP8Buffer l1_acts;
 
@@ -245,29 +439,34 @@ public:
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.native_a4 ? 2u : 1u},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.native_a4 ? 2u : 1u},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
-    Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+    Buffer<bf16_t> shared_output{
+        next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
 
-    // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
+    // Per token/topk: rank [31:24], packed return row or producer block [23:0].
+    // LL probes the returned row in the active bank. UINT32_MAX masks the route.
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
 
+    // Mode-independent offsets allow both launches to reuse one registered buffer.
+    Buffer<fp8_t> x_A4{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * (config.hidden / 2), kNumBufferAlignmentBytes};
+    Buffer<int16_t> x_A4_sf{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_input_sf_pairs, kNumBufferAlignmentBytes};
+
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, CombineGeometry reserve = {}):
+        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        combine_geometry(reserve.topk ? reserve : CombineGeometry{config.num_topk, config.num_max_tokens_per_rank, config.hidden}) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout
