@@ -451,7 +451,46 @@ static void test_return_bank_reset() {
     }
 }
 
+constexpr layout::Workspace kFlash{{64, 384, 1, 512, 6, 5120, 2048}};
+static_assert(kFlash.config.supports_flash_wave(64) && kFlash.config.supports_flash_wave(256) &&
+              kFlash.config.supports_flash_wave(512));
+static_assert(!kFlash.config.supports_flash_wave(0) && !kFlash.config.supports_flash_wave(16) &&
+              !kFlash.config.supports_flash_wave(32) && !kFlash.config.supports_flash_wave(128));
+static_assert(!layout::Config{64, 384, 1, 512, 6, 5120, 2304}.supports_flash_wave(64));
+static_assert(!layout::Config{64, 448, 1, 512, 6, 5120, 2048}.supports_flash_wave(64));
+static_assert(!layout::Config{64, 384, 1, 64, 6, 5120, 2048}.supports_flash_wave(256));
+static_assert(!layout::Config{64, 384, 1, 1024, 6, 5120, 2048}.supports_flash_wave(64));
+
+static void test_flash_wave() {
+    using Phase = sched::BlockPhase;
+    for (uint32_t blocks : {0u, 1u, 2u, 3u, 6u, 13u}) {
+        for (uint32_t tokens : {64u, 256u, 512u}) {
+            for (uint32_t core = 0; core < kNumAICores; ++core) {
+                sched::LinearTaskState original{}, remapped{};
+                Phase p{}, q{};
+                const auto lane = core % 16;
+                const auto peer = lane == 2 || lane == 3 ? core + 6 :
+                                  lane == 8 || lane == 9 ? core - 6 : core;
+                do {
+                    auto snapshot = original;
+                    const auto a = sched::take_linear_task<kFlash, true, false>(tokens, blocks, original, core, p);
+                    const auto b = sched::take_linear_task<kFlash, true, true>(tokens, blocks, remapped, core, q);
+                    assert(p == q);
+                    if (p == Phase::kLinear1 && snapshot.task_base[0] == 0 && blocks >= 2) {
+                        Phase other{};
+                        const auto expected = sched::take_linear_task<kFlash, true, false>(tokens, blocks, snapshot, peer, other);
+                        assert(other == p && b == expected);
+                    } else {
+                        assert(a == b);
+                    }
+                } while (p != Phase::kDone);
+            }
+        }
+    }
+}
+
 int main() {
+    test_flash_wave();
     test_return_bank_reset();
     test_global_slots();
     test_dispatch_rows();

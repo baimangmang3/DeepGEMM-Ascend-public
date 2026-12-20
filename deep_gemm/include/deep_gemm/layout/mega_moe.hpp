@@ -190,6 +190,14 @@ struct Config {
         return local_experts <= kDispatchWarpSize && scratch <= UBSizeBytes;
     }
 
+    // The eight-entry pending window covers at most 512 tokens across 64 AIVs.
+    constexpr __aicore__ bool supports_flash_wave(uint32_t tokens) const {
+        return supports_slot_table() && num_ranks == 64 && num_experts == 384 &&
+               num_shared_experts == 1 && hidden == 5120 && intermediate_hidden == 2048 &&
+               num_topk == 6 && num_max_tokens_per_rank <= 512 && tokens <= num_max_tokens_per_rank &&
+               (tokens == 64 || tokens == 256 || tokens == 512);
+    }
+
     // Reserve the last warp for counts. A second wave of route stores can
     // reuse these warps after the two first-expert packets have been sent.
     constexpr __aicore__ uint32_t second_packet_warp() const {

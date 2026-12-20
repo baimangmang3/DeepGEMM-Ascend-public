@@ -112,7 +112,7 @@ constexpr IntraBlockEvent<1> kLinear1Full{0}, kLinear1Empty{0};
 // AIC/AIV1 Linear2: FIX -> MTE3 full, MTE3 -> FIX empty
 constexpr IntraBlockEvent<1> kLinear2Full{kNumEpilogueStages}, kLinear2Empty{kNumEpilogueStages};
 
-// AIV1: pull events 0–2 (0–4 for the EP64 slot table); push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
+// AIV1: pull events 0–2 (0–4 for EP64 slots, 0–7 for Flash wave); push is limited by UB capacity and 32 BufferIDs, or 3 with early reduction
 constexpr uint32_t kNumPullStages = 3;
 constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
@@ -133,7 +133,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
-constexpr uint32_t kCombinePendingWindow = 16;
+constexpr uint32_t kCombinePendingWindow = sched::kFlashWave ? 8 : 16;
 constexpr uint32_t kMaxInactiveResetSlabRows = 32;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kReduceFull{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kReduceOutputFull{5};
@@ -1663,8 +1663,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
     constexpr uint32_t kPullSFBytes = aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes);
 #if DEEP_GEMM_COMBINE_URMA
-    // Keep slot routing even if five pull buffers would crowd out the URMA queue.
-    constexpr uint32_t kDeepPull = 5;
+    // Account for the URMA queue before choosing the number of in-flight pulls.
+    constexpr uint32_t kDeepPull = sched::kFlashWave ? 8 : 5;
     constexpr auto kDeepPeers = aligned(ub_pull_token.offset(kDeepPull) + kDeepPull * kPullSFBytes, kNumUBAlignmentBytes);
     constexpr auto kDeepProgress = aligned(kDeepPeers + kConfig.num_ranks * sizeof(int64_t), kNumUBAlignmentBytes);
     constexpr auto kDeepJetty = aligned(kDeepProgress + kNumUBAlignmentBytes +
@@ -1675,7 +1675,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #else
     constexpr uint32_t kPullDepth = kNumPullStages;
 #endif
-    static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents);
+    static_assert(kPullDepth <= kNumPipeEvents);
+    // Only the LL sentinel path retires all Flash pull credits before Reduce starts.
+    static_assert(kPullDepth + kMaxReduceStages <= kNumPipeEvents ||
+                  (sched::kFlashWave && kSentinel && kSlots));
     constexpr ub_ptr<int16_t> ub_pull_sf(1, kPullSFBytes / sizeof(int16_t), ub_pull_token.offset(kPullDepth));
 
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullDepth), kNumUBAlignmentBytes));
@@ -2700,6 +2703,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         advance_epilogue(true);
     if (epi.phase == sched::BlockPhase::kNone)
         advance_epilogue(true);
+    // Reduce reuses MTE3 -> MTE2 event IDs 5..7. Consume even unused initial credits.
+    if constexpr (sched::kFlashWave)
+        wait<PIPE_MTE3, PIPE_MTE2, kPullDepth>(kPullEmpty);
     // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
     // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
     const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
@@ -2795,6 +2801,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
          static_cast<layout::PodUnionSync>(kPodUnionSync), DEEP_GEMM_NATIVE_A4},
         kNumMaxProgressBlocks, {kReserveTopk, kReserveTokens, kReserveHidden}};
     constexpr auto& kConfig = kWorkspace.config;
+    static_assert(!sched::kFlashWave || (kLowLatency && !kRMSNorm && kInterleaveNZ &&
+                  kConfig.supports_flash_wave(64) && kNumAIVs == 64 && kNumAICoresPerDomain == 16));
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
     static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_fixed_m) or (kLowLatency and layout::supports_pod_union(kNumRanks)));

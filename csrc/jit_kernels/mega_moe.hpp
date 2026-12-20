@@ -1,7 +1,9 @@
 #pragma once
 
 #include <torch/types.h>
+#include <cstdlib>
 #include <functional>
+#include <string_view>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
@@ -41,12 +43,17 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     DJ_HOST_ASSERT(!is_low_latency or (mega_moe::layout::supports_combine_urma(config.num_ranks) and
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
-    const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Only local task placement and buffering change. Keep the group protocol unchanged.
+    const char* flag = std::getenv("DG_EP64_FLASH_WAVE");
+    const bool flash_wave = flag && std::string_view(flag) == "1" && is_low_latency &&
+                            args.rms_weight == nullptr && args.y.scalar_type() == torch::kBFloat16 &&
+                            config.supports_flash_wave(args.num_tokens);
+    const bool interleave_nz = (is_low_latency && args.num_tokens <= 32) || flash_wave;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_PACKED_COMBINE {}
-#include <deep_gemm/mega_moe.hpp>
+{}#include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
@@ -55,6 +62,7 @@ static void __instantiate() {{
 )",
         config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
         is_low_latency and mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
+        flash_wave ? "#define DEEP_GEMM_FLASH_WAVE 1\n" : "",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
