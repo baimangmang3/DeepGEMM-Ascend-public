@@ -3,6 +3,12 @@
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
 
+// The device may fall back to single-row MTE after dispatch metadata is published.
+#if DEEP_GEMM_AUTO_URMA && DEEP_GEMM_PACKED_COMBINE
+#undef DEEP_GEMM_PACKED_COMBINE
+#define DEEP_GEMM_PACKED_COMBINE 0
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/dispatch_pair.hpp>
@@ -1662,6 +1668,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
+    // Queue thresholds use the group maximum; compute and reduction keep the local row count.
+    const uint32_t local_tokens = num_tokens;
+    num_tokens = comm_tokens;
     using JettyState = urma::State<kConfig.num_ranks>;
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
@@ -1671,11 +1680,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
-    const uint32_t batch_rows = comm_tokens > 256 ? 32u : kCombineWqeRows;
-    const uint32_t overlap_rows = comm_tokens <= 128 ? 1u : (comm_tokens <= 256 ? 4u : 16u);
+    const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
+    const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
     uint32_t num_nop_wqes = 0;
     bool has_unsignaled = false;
+    num_tokens = local_tokens;
     assert(jetty_state->completed == jetty_state->completions);
     uint32_t send_trace = MAX_DYNAMIC_ITER;
     const auto retire_urma = [&]() __aicore__ {
@@ -2594,7 +2604,7 @@ __aicore__ __forceinline__ void run_mega_moe(__gm__ rmsnorm_type* output, __gm__
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats, 0ull);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
@@ -2706,9 +2716,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr bool choose_on_device = mode == layout::PodUnionSync::kAuto;
     static_assert(kPodUnionSync == 0 || (kPodUnionSync >= 2 && kPodUnionSync <= 6));
     static_assert(!choose_on_device || (kAutoLayout && kLowLatency && DEEP_GEMM_COMBINE_URMA));
+    // Keep deferred dispatch on a metadata format shared by V0 and V5.
     static constexpr layout::Workspace workspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
-         choose_on_device ? layout::PodUnionSync::kOff : mode, DEEP_GEMM_NATIVE_A4, kAutoLayout},
+         mode, DEEP_GEMM_NATIVE_A4, kAutoLayout},
         kNumMaxProgressBlocks, {kReserveTopk, kReserveTokens, kReserveHidden}};
     asc_init();
     uint32_t lane = 3 * static_cast<uint32_t>(block_idx);
@@ -2743,7 +2754,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
             asc_vf_call<comm::build_metadata<workspace, kLowLatency, true>>(
                 dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, sym_buffer.rank_idx,
-                block_idx, early_offsets, cumulative_local_expert_recv_stats);
+                block_idx, early_offsets, cumulative_local_expert_recv_stats, epoch);
             // Metadata cannot finish until the expert owners have consumed the decision.
             notify<PIPE_V, PIPE_S>(kMetadataDone);
             wait<PIPE_V, PIPE_S>(kMetadataDone);

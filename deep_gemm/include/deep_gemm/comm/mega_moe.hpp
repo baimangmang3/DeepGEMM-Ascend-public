@@ -46,12 +46,6 @@ __aicore__ inline void print_local_timeout(uint32_t rank_idx) {
     __asc_aicore::printf("MegaMoE local wait timeout: rank=%u core=%u\n", rank_idx, block_idx);
 }
 
-__aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
-                                         uint64_t prefix, bool wait_done) {
-    __asc_aicore::printf("MegaMoE peer wait timeout: rank=%u aiv=%u peer=%u prefix=0x%llx wait_done=%u\n",
-                         rank_idx, aiv_idx, peer_idx, prefix, wait_done);
-}
-
 constexpr uint32_t kOfferCountBits = 13, kOfferCountMask = (1u << kOfferCountBits) - 1;
 static_assert(layout::kNumFastSrcSlotsPerExpert < kOfferCountMask);
 
@@ -118,6 +112,12 @@ __aicore__ inline void finish_batch_decision(__gm__ uint8_t* local, uint32_t ran
     constexpr PipeEvent<PIPE_V, PIPE_S> ready{0};
     notify<PIPE_V, PIPE_S>(ready);
     wait<PIPE_V, PIPE_S>(ready);
+}
+
+__aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
+                                         uint64_t prefix, bool wait_done) {
+    __asc_aicore::printf("MegaMoE peer wait timeout: rank=%u aiv=%u peer=%u prefix=0x%llx wait_done=%u\n",
+                         rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
 template <const auto& kWorkspace>
@@ -215,7 +215,8 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 template <const auto& kWorkspace, bool kLowLatency, bool kDeferred = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                     uint64_t decision_epoch) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -226,10 +227,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
         if (thread_idx == 0)
-            ub_meta_bank[0] = asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull;
+            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
         asc_syncthreads();
     }
-    const uint64_t meta_bank = kLowLatency ? (ub_meta_bank[0] & 1u) : 0ull;
+    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -386,7 +387,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 // Source counts, records and prefix sums are identical for V0 and V5.
                 // The first mode-dependent output is this expert's source-row stride.
                 const auto choice = kWorkspace.batch_decision.get_ptr(buffer);
-                DG_SIMT_WAIT_UNTIL(asc_ldcg(&choice->epoch) == ub_meta_bank[0],
+                DG_SIMT_WAIT_UNTIL(asc_ldcg(&choice->epoch) == decision_epoch,
                     __asc_simt_vf::printf("batch decision timeout rank=%u core=%u\\n", rank_idx, core_idx));
                 grouped_stride = asc_ldcg(&choice->backend) == static_cast<uint32_t>(layout::CombineBackend::kUrmaV5);
             }
