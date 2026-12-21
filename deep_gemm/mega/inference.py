@@ -1,10 +1,13 @@
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.distributed as dist
 
 from .. import _C
+from .pod_union_policy import AUTO_WORKSPACE, has_urma_octets
 
 BLOCK_N = _C._mega_moe_block_n
 
@@ -38,8 +41,16 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
-    Views share the root handle and its channels.
+    Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
+    Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
+    or 'v5' for bounded Combine lag with fixed M-blocks.
+    LL Combine uses prepared URMA channels; the supported EP64/EP32 Flash shape can select
+    MTE/URMA V0/URMA V5 inside the kernel from the maximum active token count.
+    Roots prepare URMA channels collectively by default on supported topologies.
+    For an MTE-only root, pass prepare_urma=False on every rank and combine_urma=False
+    at launch. This skips eager setup only; prepare channels before capturing URMA calls.
+    Views share the root handle and its channels regardless of prepare_urma.
+    All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -52,7 +63,10 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None,
+                 union_port_ids: Sequence[int] | None = None,
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 prepare_urma: bool = True):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -71,16 +85,43 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.activation = activation
 
+        port_ids = None if union_port_ids is None else tuple(union_port_ids)
+        if union_sync not in (None, 'v2', 'v3', 'v4', 'v5'):
+            raise ValueError("union_sync must be 'v2', 'v3', 'v4' or 'v5'")
+        sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5}[union_sync]
+        if base is not None:
+            if port_ids is not None and port_ids != base._union_port_ids:
+                raise ValueError('POD Union port mapping must match the base buffer')
+            if sync_mode and sync_mode != base._union_sync_mode:
+                raise ValueError('POD Union sync mode must match the base buffer')
+            port_ids = base._union_port_ids
+            sync_mode = base._union_sync_mode
+        elif port_ids is not None and union_sync is None:
+            sync_mode = 3
+        if port_ids is None and sync_mode not in (0, AUTO_WORKSPACE):
+            raise ValueError('union_sync requires the physical port mapping in union_port_ids')
+        if port_ids is not None:
+            ports = port_ids[::8]
+            size = group.size()
+            if (size not in (32, 64) or len(port_ids) != size or len(set(ports)) != size // 8
+                    or tuple(port for port in ports for _ in range(8)) != port_ids):
+                raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
+        if base is None:
+            rank_idx = group.rank()
+            comm_name = group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx)
+            if port_ids is None and group.size() in (32, 64) and has_urma_octets(group, comm_name):
+                sync_mode = AUTO_WORKSPACE
+        self._union_port_ids = port_ids
+        self._union_sync_mode = sync_mode
+
         if base is not None and (base.x is None or base.input_dtype != input_dtype):
             raise ValueError("A view must use the activation dtype of its base buffer")
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
         if base is None:
-            rank_idx = group.rank()
-            self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+            self.handle = _C.SymmBuffer(rank_idx, group.size(), comm_name, num_bytes)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -95,13 +136,13 @@ class SymmBuffer:
          self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
         self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
-            if group.size() in (8, 16, 32, 64):
+            if prepare_urma and group.size() in (8, 16, 32, 64):
                 # A kernel boot ID identifies the host even with per-container hostnames.
                 hosts = [None] * group.size()
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
                 rank_hosts = _urma_rank_hosts(hosts)
                 if rank_hosts is not None:
-                    self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
+                    self._combine_urma_rows = self.handle.prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
 
@@ -122,6 +163,17 @@ class SymmBuffer:
     @property
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
+
+    def prepare_combine_urma(self, rank_hosts: list[int] | None = None) -> torch.Tensor:
+        """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
+
+        Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
+        """
+        assert self.handle is not None
+        rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
+        self._combine_urma_rows = rows
+        dist.barrier(self.group)
+        return rows
 
     def mhc_outputs(self, num_tokens: int, *, use_a4: bool = False):
         """Row-major mHC outputs backed by this buffer. Forward y_fp4 as MegaMoE y_fp4."""
@@ -232,6 +284,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
+                     combine_urma: bool | None = None,
                      before_launch=None,
                      y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
@@ -246,8 +299,12 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
-    Non-LL uses MTE. Other group sizes support non-LL only.
+    EP64/EP32 Flash LL selects Combine using the maximum active token count exchanged inside the kernel.
+    Each rank retains its local y row count. Explicit False forces MTE.
+    Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
+    preparing channels on the buffer. All ranks must use the same backend.
+    Buffers configured with union_port_ids require explicit low_latency=True.
+    Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
@@ -265,5 +322,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4
+        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4,
+        combine_urma, sym_buffer._union_sync_mode
     )
