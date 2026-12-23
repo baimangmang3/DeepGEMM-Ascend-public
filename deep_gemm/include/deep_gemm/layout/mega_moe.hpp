@@ -6,6 +6,20 @@
 #include <deep_gemm/common.hpp>
 #include <deep_gemm/layout/sym_buffer.hpp>
 
+namespace deep_gemm::mega_moe {
+
+// Scheduling follows the launch width. Workspace sizes below retain their
+// 32-core capacity so a buffer can be reused across different launch widths.
+#ifdef DEEP_GEMM_MOE_NUM_CORES
+constexpr uint32_t kLaunchCores = DEEP_GEMM_MOE_NUM_CORES;
+#else
+constexpr uint32_t kLaunchCores = kNumAICores;
+#endif
+constexpr uint32_t kLaunchAIVs = 2 * kLaunchCores;
+constexpr uint32_t kLaunchCoresPerDomain = kLaunchCores / kNumLocalityDomains;
+
+} // namespace deep_gemm::mega_moe
+
 namespace deep_gemm::mega_moe::layout {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape

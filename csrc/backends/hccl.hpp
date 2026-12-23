@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -131,8 +132,11 @@ private:
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
-        const uint32_t layer = layers[1];
+        // Some single-node EP8 systems expose UBMEM only on layer 0.
+        const auto override_layer = std::getenv("DG_EP8_NETWORK_LAYER_INDEX");
+        const uint32_t index = num_ranks == 8 && override_layer && std::string(override_layer) == "0" ? 0 : 1;
+        DJ_HOST_ASSERT(index < num_layers, "UBMEM layer index {} out of range for {} layers", index, num_layers);
+        const uint32_t layer = layers[index];
 
         std::vector<HcclChannelDesc> descriptors;
         descriptors.reserve(num_ranks - 1);

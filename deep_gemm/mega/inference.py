@@ -38,7 +38,7 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
+    LL Combine uses MTE on 28-core EP8 and URMA V0 on 32-core devices.
     Views share the root handle and its channels.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -96,11 +96,17 @@ class SymmBuffer:
         self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
             if group.size() in (8, 16, 32, 64):
-                # A kernel boot ID identifies the host even with per-container hostnames.
-                hosts = [None] * group.size()
-                dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
-                rank_hosts = _urma_rank_hosts(hosts)
-                if rank_hosts is not None:
+                # Agree on the transport before any rank starts channel setup.
+                host = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                peers = [None] * group.size()
+                cores = self.handle._device_cores
+                dist.all_gather_object(peers, (host, cores), group=group)
+                if any(count != cores for _, count in peers):
+                    raise ValueError('MegaMoE requires the same AI core count on every rank')
+                rank_hosts = _urma_rank_hosts([name for name, _ in peers])
+                if cores == 28 and group.size() == 8 and rank_hosts != []:
+                    raise ValueError('28-core EP8 MTE requires a single host')
+                if cores == 32 and rank_hosts is not None:
                     self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
             torch.npu.synchronize()
             dist.barrier(group)
@@ -233,7 +239,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      before_launch=None,
-                     y_fp4: torch.Tensor | None = None) -> None:
+                     y_fp4: torch.Tensor | None = None,
+                     shared_routed_post_scale: float | None = None,
+                     num_ai_cores: int | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     x and x_sf in sym_buffer contain MXFP8 activations and their scales.
@@ -246,10 +254,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
+    On a 28-core device EP8 uses MTE with 20 cores for LL and 28 otherwise.
+    All ranks must use the same positive even num_ai_cores for MTE.
+    On 32-core devices LL uses URMA V0 on EP8/16/32/64 and requires 32 cores.
     Non-LL uses MTE. Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
+
+    Set shared_routed_post_scale for SGLang shared-expert decode numerics.
+    This mode requires A8W4, a finite scale, shared weights and no RMSNorm.
+    All ranks must select the same numerical mode. A scale of 1 still selects
+    this mode, which applies route weights in Combine.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -265,5 +280,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4
+        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4,
+        shared_routed_post_scale, num_ai_cores
     )

@@ -88,7 +88,7 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 
 <a id="urma-combine"></a>
 
-## 4. 所有 BS 的低延迟 decode 固定使用 URMA V0
+## 4. 32 核设备的低延迟 decode 使用 URMA V0
 
 适用场景为 DeepSeek V4.1 Flash、8 机 × 8 rank 的 EP64 低延迟 decode。BS 按每个 rank 实际传入算子的 token 行数计算。所有受支持的行数均走 V0，例如 1、8、16、32、64、128、192、256、512、768 和 1024。填充后也按相同配置运行。低延迟接口要求每个 rank 最多 4096 行、同一 token 的 top-k 专家互异。
 
@@ -129,3 +129,24 @@ deep_gemm_pod.fp8_fp4_mega_moe(
 主模型和草稿模型顺序复用同一个根 buffer 时，根 buffer 必须容纳所有 view 的工作区及 Combine bank。各 view 沿用根 buffer 的 bank 布局，可使用不同的 top-k 和专家数。所有 EP rank 按相同顺序执行主模型和草稿模型调用。
 
 旧调用中的 `x_A4=` 改为 `y_fp4=`。buffer 上的 `x_A4` 与 `x_A4_sf` 仍是打包激活和 scale 的存储视图。[本分支 Python 接口](../deep_gemm/mega/inference.py)
+
+## 5. 单机 EP8 和共享专家后置加权
+
+28 核设备的单机 EP8 走 MTE，低延迟默认启动 20 核，常规模式默认启动 28 核。
+省略 `low_latency` 时，注册容量不超过 4096 行会自动选低延迟。32 核设备的低延迟路径沿用第 4 节的 URMA V0。
+如需对比 MTE 的核数，在所有 rank 传入相同的 `num_ai_cores`，取值为可用核数以内的正偶数。
+仅当单机 EP8 的 UBMEM 位于第 0 层时，在创建根 buffer 前设置 `DG_EP8_NETWORK_LAYER_INDEX=0`，默认仍用第 1 层。
+
+`fp8_fp4_mega_moe` 提供两种计算顺序，所有 rank 应使用相同的设置。
+
+| `shared_routed_post_scale` | 计算顺序 |
+| --- | --- |
+| 省略或 `None` | 沿用原算法，在 SwiGLU 后、重新量化前乘各路由权重。 |
+| 传入有限数值 | 适用于带共享专家且未融合 RMSNorm 的 A8W4。Combine 按路由权重汇总有效专家输出，舍入到 BF16，再乘传入的系数，最后加共享专家输出。 |
+
+显式传 `1.0` 仍会选择后置加权。两个路径的量化和舍入位置不同，输出可能不同。
+可在装好 `deep_gemm_pod` 的单机八卡环境下核对两种路径，追加 `--ht` 可测常规模式。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/mega_moe_ep8_shared.py
+```

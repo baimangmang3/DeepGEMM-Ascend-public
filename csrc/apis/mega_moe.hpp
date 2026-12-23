@@ -52,6 +52,7 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    const int device_cores = jit->device.get_num_sms();
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
@@ -162,14 +163,14 @@ static auto get_symm_buffer_size_for_mega_moe(
     return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
 }
 
-static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
-                                           uint32_t num_k, uint32_t num_experts_per_rank = 0) {
+static layout::LinearWeights check_weights(const c10::Device& device, const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple,
+                                           uint32_t num_n_blocks, uint32_t num_k, uint32_t num_experts_per_rank = 0) {
     const auto& [weights, weights_sf] = weights_tuple;
     const bool is_shared = num_experts_per_rank == 0;
     DJ_HOST_ASSERT(weights.scalar_type() == (is_shared ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
-    DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
-                   weights_sf.device().type() == c10::DeviceType::PrivateUse1);
+    DJ_HOST_ASSERT(weights.device() == device and weights_sf.device() == device,
+                   "weights and scales must be on the output device");
     // Shared weights omit the expert dimension and store unpacked FP8 data
     const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_shared ? 1 : 2)};
     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
@@ -198,10 +199,16 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    const std::function<void()>& before_launch, const std::optional<torch::Tensor>& y_fp4
+    const std::function<void()>& before_launch, const std::optional<torch::Tensor>& y_fp4,
+    const std::optional<float>& shared_routed_post_scale, const std::optional<int>& num_ai_cores
 ) {
     const bool native_a4 = y_fp4.has_value();
     // Config checks
+    if (shared_routed_post_scale) {
+        DJ_HOST_ASSERT(!native_a4 && num_shared_experts > 0 && !rms_weight && std::isfinite(*shared_routed_post_scale),
+                       "shared_routed_post_scale requires A8W4, shared experts, a finite scale and no RMSNorm");
+        DJ_HOST_ASSERT(num_topk < std::numeric_limits<uint32_t>::digits, "Combine needs a mask bit for the shared row");
+    }
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
@@ -216,7 +223,6 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
@@ -264,13 +270,15 @@ static void fp8_fp4_mega_moe(
     }
 
     // Check transformed weights and scales
-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank);
-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
+    const auto l1 = check_weights(y.device(), l1_weights_tuple,
+                                  intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank);
+    const auto l2 = check_weights(y.device(), l2_weights_tuple,
+                                  hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
     layout::LinearWeights shared_l1{}, shared_l2{};
     if (num_shared_experts > 0) {
-        shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
+        shared_l1 = check_weights(y.device(), shared_l1_weights_tuple_opt.value(),
                                   workspace.config.shared_intermediate_hidden / (layout::BLOCK_N / 2), hidden);
-        shared_l2 = check_weights(shared_l2_weights_tuple_opt.value(),
+        shared_l2 = check_weights(y.device(), shared_l2_weights_tuple_opt.value(),
                                   hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden);
     }
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
@@ -292,6 +300,8 @@ static void fp8_fp4_mega_moe(
         .urma_channels = handle.combine_urma_rows.defined() ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
+        .shared_routed_post_scale = shared_routed_post_scale,
+        .num_ai_cores = num_ai_cores,
     });
 }
 
@@ -300,6 +310,7 @@ static void register_apis(py::module_& m) {
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def_readonly("_device_cores", &SymmBuffer::device_cores)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
@@ -346,7 +357,8 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(),
-          py::arg("before_launch") = nullptr, py::arg("y_fp4") = std::nullopt);
+          py::arg("before_launch") = nullptr, py::arg("y_fp4") = std::nullopt,
+          py::arg("shared_routed_post_scale") = py::none(), py::arg("num_ai_cores") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
