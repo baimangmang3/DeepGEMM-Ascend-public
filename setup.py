@@ -18,9 +18,12 @@ from scripts.pod_package import (
 
 DG_SKIP_BUILD = int(os.getenv('DG_SKIP_BUILD', '0')) == 1
 DG_USE_LOCAL_VERSION = int(os.getenv('DG_USE_LOCAL_VERSION', '1')) == 1
-PACKAGE_NAME = 'deep_gemm_pod'
-# Keep source-development builds complete; only wheel builds select two operators.
-BUILD_WHEEL = 'bdist_wheel' in sys.argv
+# Keep the distribution name consistent across metadata and wheel builds.
+BUILD_FULL = int(os.getenv('DG_BUILD_FULL', '0')) == 1
+PACKAGE_NAME = 'deep_gemm' if BUILD_FULL else 'deep_gemm_pod'
+# Development builds always compile the complete API for the source tree.
+POD_WHEEL = not BUILD_FULL and 'bdist_wheel' in sys.argv
+BUILD_BASE = 'build/full' if BUILD_FULL else ('build/pod-wheel' if POD_WHEEL else 'build/pod')
 persistent_env_names = (
     'DG_JIT_CACHE_DIR',
     'DG_JIT_DEBUG',
@@ -100,18 +103,17 @@ def get_ext_modules():
                          library_dirs=build_library_dirs,
                          # Keep POD host types/state separate
                          # when the original deep_gemm wheel is also installed.
-                         define_macros=[('deep_gemm', PACKAGE_NAME + '_host')],
+                         define_macros=[] if BUILD_FULL else [('deep_gemm', PACKAGE_NAME + '_host')],
                          extra_compile_args=cxx_flags,
                          extra_link_args=['-Wl,-Bsymbolic'])]
 
 
 class CustomBuildPy(build_py):
     def run(self):
-        # Copy only the two operator packages and their JIT header dependencies.
         build_py.run(self)
         self.generate_default_envs()
         self.generate_pyi_file()
-        if not BUILD_WHEEL:
+        if not POD_WHEEL:
             return
         package_dir = Path(self.build_lib) / PACKAGE_NAME
         native_names = {node.name for node in ast.parse((package_dir / '_C.pyi').read_text()).body
@@ -125,12 +127,12 @@ class CustomBuildPy(build_py):
     def find_package_modules(self, package, package_dir):
         modules = super().find_package_modules(package, package_dir)
         return [item for item in modules
-                if not BUILD_WHEEL or package != PACKAGE_NAME or item[1] == '__init__']
+                if not POD_WHEEL or package != PACKAGE_NAME or item[1] == '__init__']
 
     def generate_pyi_file(self):
         from scripts.generate_pyi import generate_pyi_file
 
-        if not BUILD_WHEEL:
+        if not POD_WHEEL:
             generate_pyi_file(name='_C', root=Path(current_dir) / 'csrc/apis',
                               output_dir=Path(current_dir) / 'stubs')
             shutil.copy2(Path(current_dir) / 'stubs/_C.pyi', Path(self.build_lib) / PACKAGE_NAME / '_C.pyi')
@@ -157,7 +159,7 @@ class CustomBuildPy(build_py):
 
 class CustomBuildExt(BuildExtension):
     def run(self):
-        if BUILD_WHEEL and self.extensions:
+        if POD_WHEEL and self.extensions:
             staged = stage_native_sources(current_dir, self.get_finalized_command('build').build_base, PACKAGE_NAME)
             for extension in self.extensions:
                 extension.sources = [str(staged / 'python_api.cpp')]
@@ -170,17 +172,17 @@ if __name__ == '__main__':
         name=PACKAGE_NAME,
         version=get_package_version(),
         # Map the existing source tree to the installed name without moving it.
-        packages=([PACKAGE_NAME, PACKAGE_NAME + '.mega'] if BUILD_WHEEL else
+        packages=([PACKAGE_NAME, PACKAGE_NAME + '.mega'] if POD_WHEEL else
                   [PACKAGE_NAME + name[len('deep_gemm'):]
                    for name in find_packages(include=['deep_gemm', 'deep_gemm.*'])]),
         package_dir={PACKAGE_NAME: 'deep_gemm'},
-        install_requires=[],
+        install_requires=['tilelang'] if BUILD_FULL else [],
         package_data={
-            PACKAGE_NAME: POD_HEADERS if BUILD_WHEEL else ['include/**/*'],
+            PACKAGE_NAME: POD_HEADERS if POD_WHEEL else ['include/**/*'],
         },
         ext_modules=get_ext_modules(),
         zip_safe=False,
-        options={'build': {'build_base': 'build/pod-wheel' if BUILD_WHEEL else 'build/pod'}},
+        options={'build': {'build_base': BUILD_BASE}},
         cmdclass={
             'build_py': CustomBuildPy,
             'build_ext': CustomBuildExt,

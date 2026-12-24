@@ -1,6 +1,6 @@
 # DeepGEMM Ascend
 
-**本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+默认构建 [POD wheel](docs/megamoe-pod-inference.md)，通过 `deep_gemm_pod` 提供 MegaMHC 和 MegaMoE。需要使用本仓库的其他算子时，可用 `DG_BUILD_FULL=1` [构建完整的 `deep_gemm` wheel](#installation)。
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
@@ -44,7 +44,34 @@ cat develop.sh
 
 ### Installation
 
-For the `deep_gemm_pod` wheel, build from this checkout and install it into the model worker's Python environment. See the [POD build and installation commands](docs/megamoe-pod-inference.md#pod-install).
+| Build | Python import | Contents |
+| --- | --- | --- |
+| [Default POD wheel](docs/megamoe-pod-inference.md#pod-install) | `deep_gemm_pod` | MegaMHC, MegaMoE and their runtime dependencies |
+| `DG_BUILD_FULL=1` | `deep_gemm` | All bindings and JIT headers from this checkout, including MegaGate, GEMM, einsum, MQA, experimental projections and the TileLang HC kernel |
+
+To build the full wheel, use an environment with the prerequisites above and an Ascend-enabled TileLang installation. Choose an environment where no other distribution owns the `deep_gemm` import.
+
+```bash
+git submodule update --init --recursive
+wheel_dir=$(mktemp -d)
+DG_BUILD_FULL=1 python3 setup.py bdist_wheel --dist-dir "$wheel_dir" &&
+    python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/deep_gemm-*.whl
+```
+
+Verify from outside the checkout so Python loads the installed extension.
+
+```bash
+(cd "$wheel_dir" && python3 - <<'PY'
+import deep_gemm as dg
+
+print(dg.__version__, dg.__file__)
+for op in (dg.bf16_mega_gate, dg.fp8_gemm_nt, dg.fp8_einsum,
+           dg.fp8_fp4_paged_mqa_logits, dg.experimental.v41f_qkv_lora,
+           dg.mega_mhc, dg.fp8_fp4_mega_moe):
+    assert callable(op)
+PY
+)
+```
 
 ## Interfaces
 
